@@ -1,0 +1,183 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: saltminions.salt.vcf.io
+spec:
+  group: salt.vcf.io
+  names:
+    kind: SaltMinion
+    listKind: SaltMinionList
+    plural: saltminions
+    shortNames:
+    - sm
+    singular: saltminion
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.minionID
+      name: Minion
+      type: string
+    - jsonPath: .status.keyStatus
+      name: Key
+      type: string
+    - jsonPath: .status.saltStatus
+      name: Salt
+      type: string
+    - jsonPath: .status.highstate.status
+      name: Highstate
+      type: string
+    - jsonPath: .status.health
+      name: Health
+      priority: 1
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          SaltMinion is the operator's record of one VirtualMachine's Salt minion: key, bootstrap and
+          highstate evidence. It has the VM's name, is owned by the VM and is removed with it. Teams can
+          read it, only the operator writes it.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          status:
+            description: SaltMinionStatus is the operator's record of a VM's Salt
+              minion. Only the operator writes it.
+            properties:
+              acceptedAt:
+                description: acceptedAt is when the key was accepted, the start of
+                  the bootstrap clock.
+                format: date-time
+                type: string
+              bulkRetryHandled:
+                description: bulkRetryHandled is the SaltKeyConfig bulk retry token
+                  already acted on.
+                type: string
+              health:
+                description: |-
+                  health summarises the record for Argo CD and people: Healthy, Progressing or Degraded,
+                  followed by a reason. The VM carries the same value in the salt.vcf.io/health annotation.
+                type: string
+              highstate:
+                description: highstate is the last highstate the operator ran.
+                properties:
+                  failedCount:
+                    description: failedCount is the number of states that failed.
+                    format: int32
+                    type: integer
+                  failedStates:
+                    description: failedStates lists the IDs of the states that failed,
+                      comma separated.
+                    type: string
+                  jid:
+                    description: jid is the Salt job ID of the highstate.
+                    type: string
+                  status:
+                    description: status is Running, Success or Failed.
+                    type: string
+                  time:
+                    description: time is when the result was recorded.
+                    format: date-time
+                    type: string
+                type: object
+              intentHash:
+                description: intentHash is the hash of the VM's Salt intent the last
+                  highstate ran for.
+                type: string
+              keyCleared:
+                description: keyCleared is true once the private key was removed from
+                  the VM's bootstrap Secret.
+                type: boolean
+              keyStatus:
+                description: keyStatus is Preseeded, TimedOut, Accepted, Failed, Deleted
+                  or DeleteFailed.
+                type: string
+              matchMethod:
+                description: 'matchMethod is how the key was matched: preseed, or
+                  name under discovery, where the pending key is the minion ID.'
+                type: string
+              minionID:
+                description: minionID is the Salt minion ID of the VM.
+                type: string
+              pendingStep:
+                description: pendingStep is a dispatched job whose answer the operator
+                  has not read yet.
+                properties:
+                  function:
+                    description: function is the Salt function of the job, such as
+                      test.ping.
+                    type: string
+                  jid:
+                    description: jid is the Salt job ID.
+                    type: string
+                  masterSeen:
+                    description: masterSeen is the Salt master's last presence record
+                      in RaaS at dispatch.
+                    type: string
+                  since:
+                    description: since is when the job was dispatched.
+                    format: date-time
+                    type: string
+                required:
+                - function
+                - jid
+                - since
+                type: object
+              probeAt:
+                description: probeAt is when the operator sent probeJID.
+                format: date-time
+                type: string
+              probeJID:
+                description: probeJID is the last test.ping sent to a preseeded minion
+                  whose VM shows no IP yet.
+                type: string
+              publicKeys:
+                description: publicKeys lists the public keys the operator sent to
+                  the master for this VM, newest last.
+                items:
+                  type: string
+                type: array
+              ready:
+                description: ready is true when the last highstate succeeded for the
+                  current intent.
+                type: boolean
+              retryHandled:
+                description: retryHandled is the value of the VM's salt.vcf.io/retry-request
+                  annotation already acted on.
+                type: string
+              saltStatus:
+                description: saltStatus is the bootstrap step reached, such as Pinged,
+                  KeyProven, PillarRefreshed, Ready, Failed/Ping or Failed/KeyProof.
+                type: string
+              staleKeySince:
+                description: staleKeySince is when the operator first saw a key it
+                  did not send accepted for the minion ID.
+                format: date-time
+                type: string
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

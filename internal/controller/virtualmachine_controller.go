@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"golang.org/x/sync/singleflight"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -29,6 +31,8 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
+	utilwait "k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -50,6 +54,12 @@ const saltFinalizer = "salt.vcf.io/cleanup"
 
 const postAcceptStepTimeout = 2 * time.Minute
 
+const stepPollInterval = 10 * time.Second
+
+const staleKeyGrace = 2 * time.Minute
+
+const staleKeyRecheck = time.Minute
+
 var minMasterSilence = time.Minute
 
 const eventMasterSilent = "SaltMasterSilent"
@@ -58,7 +68,21 @@ const postAcceptDelay = 30 * time.Second
 
 const maxBootstrapDuration = 10 * time.Minute
 
+const (
+	preseedProbeInterval = time.Minute
+	preseedProbeDelay    = 2 * time.Minute
+	lateProbeMaxInterval = 30 * time.Minute
+	lateProbeLimit       = 24 * time.Hour
+)
+
 const intentHashVersion = "v2:"
+
+const (
+	intentSkewRetry         = 120 * time.Second
+	intentSkewBound         = 10 * time.Minute
+	stateIntentSkew         = "pillar_guard_intent_skew"
+	stateIntentUnverifiable = "pillar_guard_intent_unverifiable"
+)
 
 const failedStatusPrefix = "Failed/"
 
@@ -67,14 +91,23 @@ const saltStatusReady = "Ready"
 const saltStatusHighstateDispatched = "HighstateDispatched"
 
 const (
-	keyStatusAccepted     = "Accepted"
-	keyStatusFailed       = "Failed"
-	keyStatusDeleted      = "Deleted"
-	keyStatusPreseeded    = "Preseeded"
-	matchMethodPreseed    = "preseed"
-	bootstrapSecretSuffix = "-salt-bootstrap"
-	bootstrapKeyCleared   = "cleared"
-	guestSignalKey        = "salt-key-written"
+	saltStatusKeyProven      = "KeyProven"
+	saltStatusFailedKeyProof = failedStatusPrefix + "KeyProof"
+)
+
+const (
+	keyStatusAccepted         = "Accepted"
+	keyStatusFailed           = "Failed"
+	highstateStatusFailed     = "Failed"
+	saltStatusPillarRefreshed = "PillarRefreshed"
+	keyStatusDeleted          = "Deleted"
+	keyStatusPreseeded        = "Preseeded"
+	keyStatusTimedOut         = "TimedOut"
+	matchMethodPreseed        = "preseed"
+	matchMethodName           = "name"
+	bootstrapSecretSuffix     = "-salt-bootstrap"
+	bootstrapKeyCleared       = "cleared"
+	guestSignalKey            = "salt-key-written"
 )
 
 const (
@@ -109,6 +142,8 @@ const (
 
 	AnnotationKeyCleared = "salt.vcf.io/key-cleared"
 
+	AnnotationMinionPublicKeys = "salt.vcf.io/minion-public-keys"
+
 	AnnotationHighstateFailedCount = "salt.vcf.io/highstate-failed-count"
 
 	AnnotationHighstateFailedStates = "salt.vcf.io/highstate-failed-states"
@@ -118,6 +153,14 @@ const (
 	AnnotationRetryHandled = "salt.vcf.io/retry-handled"
 
 	AnnotationBulkRetryHandled = "salt.vcf.io/bulk-retry-handled"
+
+	AnnotationProbeJID = "salt.vcf.io/probe-jid"
+
+	AnnotationProbeAt = "salt.vcf.io/probe-at"
+
+	AnnotationPendingStep = "salt.vcf.io/pending-step"
+
+	AnnotationStaleKeySince = "salt.vcf.io/stale-key-since"
 )
 
 var nonIntentAnnotations = map[string]bool{
@@ -132,10 +175,16 @@ var nonIntentAnnotations = map[string]bool{
 	AnnotationRolesHash:             true,
 	AnnotationAcceptedAt:            true,
 	AnnotationKeyCleared:            true,
+	AnnotationMinionPublicKeys:      true,
 	AnnotationHighstateFailedCount:  true,
 	AnnotationHighstateFailedStates: true,
 	AnnotationRetryHandled:          true,
 	AnnotationBulkRetryHandled:      true,
+	AnnotationProbeJID:              true,
+	AnnotationProbeAt:               true,
+	AnnotationPendingStep:           true,
+	AnnotationStaleKeySince:         true,
+	AnnotationHealth:                true,
 
 	AnnotationRetryRequest: true,
 }
@@ -146,43 +195,116 @@ var virtualMachineGVK = schema.GroupVersionKind{
 	Kind:    "VirtualMachine",
 }
 
-type SaltClientFactory func(raasURL, username, password, masterID string, skipTLS bool, log logr.Logger) salt.Client
+type SaltClientFactory func(
+	raasURL, username, password, masterID string, skipTLS bool, caBundle string, log logr.Logger,
+) salt.Client
 
-const saltClientCacheTTL = 20 * time.Minute
+const (
+	saltClientCacheTTL     = 20 * time.Minute
+	rejectedLoginRetryWait = 5 * time.Minute
+	connectionRecheck      = 30 * time.Second
+)
 
 type saltClientCache struct {
-	mu      sync.Mutex
-	entries map[types.NamespacedName]saltCacheEntry
+	mu       sync.Mutex
+	clients  map[loginKey]cachedClient
+	conns    map[types.NamespacedName]resolvedConn
+	rejected map[loginKey]rejectedLogin
+	logins   singleflight.Group
 }
 
-type saltCacheEntry struct {
+type loginKey struct {
+	url           string
+	masterID      string
+	username      string
+	password      string
+	skipTLSVerify bool
+	caBundle      string
+}
+
+func loginKeyOf(conn raasconn.Connection) loginKey {
+	return loginKey{
+		url:           conn.URL,
+		masterID:      conn.MasterID,
+		username:      conn.Username,
+		password:      conn.Password,
+		skipTLSVerify: conn.SkipTLSVerify,
+		caBundle:      conn.CABundle,
+	}
+}
+
+func (k loginKey) flightKey() string {
+	sum := sha256.Sum256(fmt.Appendf(nil, "%q %q %q %q %t %q", k.url, k.masterID, k.username, k.password, k.skipTLSVerify, k.caBundle))
+	return hex.EncodeToString(sum[:])
+}
+
+type rejectedLogin struct {
+	err   error
+	until time.Time
+}
+
+func (c *saltClientCache) rejectedFor(key loginKey) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.rejected[key]
+	if !ok || time.Now().After(e.until) {
+		delete(c.rejected, key)
+		return nil
+	}
+	return e.err
+}
+
+func (c *saltClientCache) reject(key loginKey, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	maps.DeleteFunc(c.rejected, func(_ loginKey, e rejectedLogin) bool { return now.After(e.until) })
+	c.rejected[key] = rejectedLogin{err: err, until: now.Add(rejectedLoginRetryWait)}
+}
+
+type cachedClient struct {
 	client    salt.Client
-	configRV  string
 	expiresAt time.Time
 }
 
-func (c *saltClientCache) get(key types.NamespacedName, configRV string) (salt.Client, bool) {
+type resolvedConn struct {
+	login     loginKey
+	configRV  string
+	checkedAt time.Time
+}
+
+func (c *saltClientCache) connection(cfg types.NamespacedName, configRV string) (loginKey, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	e, ok := c.entries[key]
-	if !ok {
-		return nil, false
+	e, ok := c.conns[cfg]
+	if !ok || e.configRV != configRV || time.Since(e.checkedAt) > connectionRecheck {
+		return loginKey{}, false
 	}
-	if e.configRV != configRV || time.Now().After(e.expiresAt) {
-		delete(c.entries, key)
+	return e.login, true
+}
+
+func (c *saltClientCache) client(key loginKey) (salt.Client, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.clients[key]
+	if !ok || time.Now().After(e.expiresAt) {
 		return nil, false
 	}
 	return e.client, true
 }
 
-func (c *saltClientCache) set(key types.NamespacedName, configRV string, cl salt.Client) {
+func (c *saltClientCache) remember(cfg types.NamespacedName, configRV string, key loginKey, cl salt.Client) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.entries[key] = saltCacheEntry{
-		client:    cl,
-		configRV:  configRV,
-		expiresAt: time.Now().Add(saltClientCacheTTL),
+	now := time.Now()
+	maps.DeleteFunc(c.clients, func(_ loginKey, e cachedClient) bool { return now.After(e.expiresAt) })
+	maps.DeleteFunc(c.conns, func(_ types.NamespacedName, e resolvedConn) bool {
+		return now.Sub(e.checkedAt) > saltClientCacheTTL
+	})
+	if _, ok := c.clients[key]; !ok {
+		c.clients[key] = cachedClient{client: cl, expiresAt: now.Add(saltClientCacheTTL)}
 	}
+	c.conns[cfg] = resolvedConn{login: key, configRV: configRV, checkedAt: now}
 }
 
 type VirtualMachineReconciler struct {
@@ -191,13 +313,20 @@ type VirtualMachineReconciler struct {
 	Recorder                record.EventRecorder
 	DefaultConnection       raasconn.Default
 	MaxConcurrentReconciles int
+	MinionKeyBits           int
+	APIReader               client.Reader
 	cacheOnce               sync.Once
 	saltCache               *saltClientCache
+	proofChallenges         sync.Map
 }
 
 func (r *VirtualMachineReconciler) getCache() *saltClientCache {
 	r.cacheOnce.Do(func() {
-		r.saltCache = &saltClientCache{entries: make(map[types.NamespacedName]saltCacheEntry)}
+		r.saltCache = &saltClientCache{
+			clients:  make(map[loginKey]cachedClient),
+			conns:    make(map[types.NamespacedName]resolvedConn),
+			rejected: make(map[loginKey]rejectedLogin),
+		}
 	})
 	return r.saltCache
 }
@@ -205,6 +334,8 @@ func (r *VirtualMachineReconciler) getCache() *saltClientCache {
 // +kubebuilder:rbac:groups=vmoperator.vmware.com,resources=virtualmachines,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=vmoperator.vmware.com,resources=virtualmachines/status,verbs=get
 // +kubebuilder:rbac:groups=salt.vcf.io,resources=saltkeyconfigs,verbs=get;list;watch
+// +kubebuilder:rbac:groups=salt.vcf.io,resources=saltminions,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups=salt.vcf.io,resources=saltminions/status,verbs=get;patch
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=core,resources=secrets,verbs=create;update;patch
 
@@ -214,11 +345,19 @@ func (r *VirtualMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	vm := &unstructured.Unstructured{}
 	vm.SetGroupVersionKind(virtualMachineGVK)
 	if err := r.Get(ctx, req.NamespacedName, vm); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{}, r.deleteOrphanMinion(ctx, req.NamespacedName)
+		}
+		return ctrl.Result{}, err
 	}
 
-	if vm.GetAnnotations()[AnnotationManaged] != annotationTrue {
+	managed := vm.GetAnnotations()[AnnotationManaged] == annotationTrue
+	deleting := !vm.GetDeletionTimestamp().IsZero()
+	if !managed && !controllerutil.ContainsFinalizer(vm, saltFinalizer) {
 		return ctrl.Result{}, nil
+	}
+	if err := r.overlayEvidence(ctx, vm); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	saltConfig, err := r.findSaltKeyConfig(ctx, req.Namespace)
@@ -235,8 +374,11 @@ func (r *VirtualMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		"saltConfig", saltConfig.Name,
 	)
 
-	if !vm.GetDeletionTimestamp().IsZero() {
+	if deleting {
 		return r.reconcileDelete(ctx, vm, saltConfig)
+	}
+	if !managed {
+		return r.clearUnmanagedKey(ctx, vm, saltConfig)
 	}
 	if !matchesVMSelector(saltConfig, vm) {
 		log.V(1).Info("VirtualMachine does not match the SaltKeyConfig vmSelector, skipping")
@@ -256,41 +398,37 @@ func (r *VirtualMachineReconciler) reconcileCreate(
 	elapsed, created := sinceVSphereCreate(vm)
 	timedOut := created && elapsed >= acceptTimeout
 
-	switch {
-	case guestSignalled(vm):
-		if err := r.clearPreseedKey(ctx, vm, "the guest signal"); err != nil {
-			return ctrl.Result{}, err
-		}
-	case timedOut:
-		if err := r.clearPreseedKey(ctx, vm, "acceptTimeout "+acceptTimeout.String()); err != nil {
-			return ctrl.Result{}, err
-		}
+	if err := r.clearKeyOnTrigger(ctx, vm, acceptTimeout, timedOut); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	if vm.GetAnnotations()[AnnotationKeyStatus] != "Accepted" {
 		preseeded := vm.GetAnnotations()[AnnotationKeyStatus] == keyStatusPreseeded
 		if vm.GetAnnotations()[AnnotationKeyStatus] == keyStatusFailed &&
-			vm.GetAnnotations()[AnnotationMatchMethod] == matchMethodPreseed {
+			vm.GetAnnotations()[AnnotationMatchMethod] == matchMethodPreseed &&
+			vm.GetAnnotations()[AnnotationStaleKeySince] == "" {
 			return ctrl.Result{}, nil
 		}
+		if vm.GetAnnotations()[AnnotationKeyStatus] == keyStatusTimedOut {
+			powerState, _, _ := unstructured.NestedString(vm.Object, "status", "powerState")
+			return r.watchLateMinion(ctx, vm, cfg, powerState, elapsed, acceptTimeout)
+		}
+		if problems := validation.IsDNS1123Label(vm.GetName()); len(problems) > 0 {
+			return ctrl.Result{}, r.refuseVMName(ctx, vm, problems)
+		}
 		if cfg.Spec.KeyAcceptance == saltv1alpha1.KeyAcceptancePreseed && !preseeded {
-			saltClient, err := r.saltClientFromConfig(ctx, cfg)
+			saltClient, err := r.saltClientForVM(ctx, vm, cfg)
 			if err != nil {
 				return ctrl.Result{}, fmt.Errorf("get salt client for %s: %w", vm.GetName(), err)
 			}
-			return r.runPreseedKey(ctx, vm, saltClient, requeueAfter)
+			return r.runPreseedKey(ctx, vm, cfg, saltClient, requeueAfter)
 		}
 		phase, _, _ := unstructured.NestedString(vm.Object, "status", "phase")
 		powerState, _, _ := unstructured.NestedString(vm.Object, "status", "powerState")
 		primaryIP, _, _ := unstructured.NestedString(vm.Object, "status", "network", "primaryIP4")
 		running := phase == "Running" || powerState == "PoweredOn"
-		if (!running || primaryIP == "") && preseeded && timedOut {
-			if err := r.patchAnnotations(ctx, vm, map[string]string{AnnotationKeyStatus: keyStatusFailed}); err != nil {
-				return ctrl.Result{}, err
-			}
-			r.Recorder.Event(vm, corev1.EventTypeWarning, "SaltKeyTimeout",
-				fmt.Sprintf("VM not running with an IP %s after creation in vSphere, recreate it for a new key", acceptTimeout))
-			return ctrl.Result{}, nil
+		if (!running || primaryIP == "") && preseeded && created {
+			return r.waitPreseededMinion(ctx, vm, cfg, powerState, elapsed, acceptTimeout, requeueAfter)
 		}
 		if !running || primaryIP == "" {
 			log.Info("Waiting for VM to be running with an IP",
@@ -299,24 +437,26 @@ func (r *VirtualMachineReconciler) reconcileCreate(
 			return ctrl.Result{RequeueAfter: requeueAfter}, nil
 		}
 		if preseeded {
-			return r.markPreseedAccepted(ctx, vm, requeueAfter)
+			return r.markPreseedAccepted(ctx, vm,
+				fmt.Sprintf("VM running with the preseeded key for minion %q", vm.GetAnnotations()[AnnotationMinionID]),
+				requeueAfter)
 		}
-		saltClient, err := r.saltClientFromConfig(ctx, cfg)
+		saltClient, err := r.saltClientForVM(ctx, vm, cfg)
 		if err != nil {
 			return ctrl.Result{}, fmt.Errorf("get salt client for %s: %w", vm.GetName(), err)
 		}
-		return r.runAcceptKey(ctx, vm, saltClient, primaryIP, acceptTimeout, requeueAfter)
+		return r.runAcceptKey(ctx, vm, saltClient, acceptTimeout, requeueAfter)
 	}
 
 	if !controllerutil.ContainsFinalizer(vm, saltFinalizer) {
 		fp := client.MergeFrom(vm.DeepCopy())
 		controllerutil.AddFinalizer(vm, saltFinalizer)
-		if err := r.Patch(ctx, vm, fp); err != nil {
+		if err := r.patchVM(ctx, vm, fp); err != nil {
 			return ctrl.Result{}, fmt.Errorf("re-add finalizer to %s: %w", vm.GetName(), err)
 		}
 	}
 
-	saltClient, err := r.saltClientFromConfig(ctx, cfg)
+	saltClient, err := r.saltClientForVM(ctx, vm, cfg)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("get salt client for %s: %w", vm.GetName(), err)
 	}
@@ -328,7 +468,6 @@ func (r *VirtualMachineReconciler) runAcceptKey(
 	ctx context.Context,
 	vm *unstructured.Unstructured,
 	saltClient salt.Client,
-	primaryIP string,
 	acceptTimeout, requeueAfter time.Duration,
 ) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
@@ -338,17 +477,17 @@ func (r *VirtualMachineReconciler) runAcceptKey(
 		return ctrl.Result{}, fmt.Errorf("list pending keys for %s: %w", vm.GetName(), err)
 	}
 
-	match := salt.FindMinionID(vm.GetName(), primaryIP, pendingKeys)
-	if match.Method != salt.MatchNone {
-		log.Info("Matched pending Salt key",
-			"name", vm.GetName(), "minionID", match.MinionID, "matchMethod", match.Method)
-		if err := saltClient.AcceptKey(ctx, match.MinionID); err != nil {
-			return ctrl.Result{}, fmt.Errorf("accept key %q for %s: %w", match.MinionID, vm.GetName(), err)
+	minionID := minionIDFor(vm)
+	if slices.Contains(pendingKeys, minionID) {
+		log.Info("Matched pending Salt key", "name", vm.GetName(), "minionID", minionID)
+		acceptJID, err := saltClient.AcceptKey(ctx, minionID)
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("accept key %q for %s: %w", minionID, vm.GetName(), err)
 		}
 		if err := r.patchAnnotations(ctx, vm, map[string]string{
 			AnnotationKeyStatus:   "Accepted",
-			AnnotationMinionID:    match.MinionID,
-			AnnotationMatchMethod: string(match.Method),
+			AnnotationMinionID:    minionID,
+			AnnotationMatchMethod: matchMethodName,
 			AnnotationAcceptedAt:  time.Now().UTC().Format(time.RFC3339),
 		}); err != nil {
 			return ctrl.Result{}, err
@@ -356,12 +495,12 @@ func (r *VirtualMachineReconciler) runAcceptKey(
 		if !controllerutil.ContainsFinalizer(vm, saltFinalizer) {
 			fp := client.MergeFrom(vm.DeepCopy())
 			controllerutil.AddFinalizer(vm, saltFinalizer)
-			if err := r.Patch(ctx, vm, fp); err != nil {
+			if err := r.patchVM(ctx, vm, fp); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
 		r.Recorder.Event(vm, corev1.EventTypeNormal, "SaltKeyAccepted",
-			fmt.Sprintf("Salt key accepted for minion %q (match: %s)", match.MinionID, match.Method))
+			withJID(fmt.Sprintf("Salt key accepted for minion %q", minionID), acceptJID))
 		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 
@@ -377,76 +516,57 @@ func (r *VirtualMachineReconciler) runAcceptKey(
 	}
 	log.Info("Accept timeout exceeded, marking as Failed",
 		"name", vm.GetName(), "elapsed", elapsed.Round(time.Second))
-	if err := r.patchAnnotations(ctx, vm, map[string]string{AnnotationKeyStatus: "Failed"}); err != nil {
+	if err := r.patchAnnotations(ctx, vm, map[string]string{AnnotationKeyStatus: keyStatusFailed}); err != nil {
 		return ctrl.Result{}, err
 	}
 	r.Recorder.Event(vm, corev1.EventTypeWarning, "SaltKeyTimeout",
-		fmt.Sprintf("No pending Salt key found for %q after %s", vm.GetName(), acceptTimeout))
+		fmt.Sprintf("No pending Salt key found for %q after %s", minionID, acceptTimeout))
 	return ctrl.Result{}, nil
 }
 
 func (r *VirtualMachineReconciler) runPreseedKey(
 	ctx context.Context,
 	vm *unstructured.Unstructured,
+	cfg *saltv1alpha1.SaltKeyConfig,
 	saltClient salt.Client,
 	requeueAfter time.Duration,
 ) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
-	minionID := vm.GetName()
+	minionID := minionIDFor(vm)
 
-	owner, err := r.minionIDOwner(ctx, vm, minionID)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if owner != nil {
-		ownerName := owner.GetNamespace() + "/" + owner.GetName()
-		if !owner.GetDeletionTimestamp().IsZero() {
-			log.Info("Minion ID still held by a VM being deleted, requeueing",
-				"name", vm.GetName(), "minionID", minionID, "owner", ownerName)
-			return ctrl.Result{RequeueAfter: requeueAfter}, nil
+	sent := sentPublicKeys(vm)
+	if len(sent) == 0 {
+		if res, stop, err := r.checkStaleKey(ctx, vm, cfg, saltClient, minionID, requeueAfter); stop || err != nil {
+			return res, err
 		}
-		if err := r.patchAnnotations(ctx, vm, map[string]string{AnnotationKeyStatus: keyStatusFailed}); err != nil {
-			return ctrl.Result{}, err
-		}
-		r.Recorder.Event(vm, corev1.EventTypeWarning, "SaltMinionIDInUse",
-			fmt.Sprintf("Minion ID %q belongs to VirtualMachine %s, no key generated", minionID, ownerName))
-		return ctrl.Result{}, nil
-	}
-
-	states, err := saltClient.KeyStates(ctx, minionID)
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("key state for %s: %w", minionID, err)
-	}
-	force := slices.ContainsFunc(states, func(s string) bool { return s != "denied" })
-	if slices.Contains(states, "pending") || slices.Contains(states, "rejected") {
-		r.Recorder.Event(vm, corev1.EventTypeWarning, "SaltForeignKeyReplaced",
-			fmt.Sprintf("Key for minion %q in state %s was not generated by the operator and is replaced",
-				minionID, strings.Join(states, ",")))
 	}
 
 	genCtx, cancel := context.WithTimeout(ctx, postAcceptStepTimeout)
 	defer cancel()
-	pair, err := saltClient.GenAcceptKey(genCtx, minionID, force)
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("generate key for %s: %w", minionID, err)
-	}
-	if pair == nil {
-		return ctrl.Result{}, fmt.Errorf("generate key for %s: a key appeared on the master after the state check", minionID)
-	}
-	masterPub, err := saltClient.MasterPublicKey(genCtx)
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("master public key for %s: %w", minionID, err)
-	}
-	if err := r.writeBootstrapSecret(ctx, vm, minionID, pair, masterPub); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	if !controllerutil.ContainsFinalizer(vm, saltFinalizer) {
-		fp := client.MergeFrom(vm.DeepCopy())
-		controllerutil.AddFinalizer(vm, saltFinalizer)
-		if err := r.Patch(ctx, vm, fp); err != nil {
+	action := "resent to the master's key runner, already in Secret %s"
+	var pub string
+	if len(sent) > 0 {
+		pub = sent[len(sent)-1]
+	} else {
+		if !hasGuestProbe(vm) {
+			if err := r.patchAnnotations(ctx, vm, map[string]string{AnnotationKeyStatus: keyStatusFailed}); err != nil {
+				return ctrl.Result{}, err
+			}
+			r.Recorder.Event(vm, corev1.EventTypeWarning, "SaltGuestProbeMissing",
+				fmt.Sprintf("No key generated for minion %q: preseed needs spec.readinessProbe.guestInfo with the key %s, "+
+					"so that the private key is cleared once the guest has written it, or use keyAcceptance: discovery "+
+					"for VMs without it", minionID, guestSignalKey))
+			return ctrl.Result{}, nil
+		}
+		var err error
+		if pub, err = r.writeNewKey(ctx, vm, cfg, minionID); err != nil {
 			return ctrl.Result{}, err
 		}
+		action = "generated, written to Secret %s and sent to the master's key runner"
+	}
+	jid, err := saltClient.PreacceptKey(genCtx, minionID, pub)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("trust key for %s: %w", minionID, err)
 	}
 	if err := r.patchAnnotations(ctx, vm, map[string]string{
 		AnnotationKeyStatus:   keyStatusPreseeded,
@@ -455,30 +575,203 @@ func (r *VirtualMachineReconciler) runPreseedKey(
 	}); err != nil {
 		return ctrl.Result{}, err
 	}
-	log.Info("Preseeded Salt key", "name", vm.GetName(), "minionID", minionID, "forced", force)
+	log.Info("Preseeded Salt key", "name", vm.GetName(), "minionID", minionID, "jid", jid, "resent", len(sent) > 0)
 	r.Recorder.Event(vm, corev1.EventTypeNormal, "SaltKeyPreseeded",
-		fmt.Sprintf("Salt key generated and accepted for minion %q, written to Secret %s",
-			minionID, vm.GetName()+bootstrapSecretSuffix))
+		withJID(fmt.Sprintf("Salt key for minion %q "+action, minionID, vm.GetName()+bootstrapSecretSuffix), jid))
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
-func (r *VirtualMachineReconciler) minionIDOwner(
+func (r *VirtualMachineReconciler) writeNewKey(
 	ctx context.Context,
 	vm *unstructured.Unstructured,
+	cfg *saltv1alpha1.SaltKeyConfig,
 	minionID string,
-) (*unstructured.Unstructured, error) {
-	list := &unstructured.UnstructuredList{}
-	list.SetGroupVersionKind(virtualMachineGVK.GroupVersion().WithKind("VirtualMachineList"))
-	if err := r.List(ctx, list); err != nil {
-		return nil, fmt.Errorf("list VirtualMachines: %w", err)
+) (string, error) {
+	bits := r.MinionKeyBits
+	if bits == 0 {
+		bits = salt.DefaultMinionKeyBits
 	}
-	for i := range list.Items {
-		other := &list.Items[i]
-		if other.GetUID() != vm.GetUID() && other.GetAnnotations()[AnnotationMinionID] == minionID {
-			return other, nil
+	masterPub, err := r.masterPublicKey(ctx, cfg)
+	if err != nil {
+		return "", fmt.Errorf("master public key for %s: %w", minionID, err)
+	}
+	pair, err := salt.GenerateKeyPair(bits)
+	if err != nil {
+		return "", fmt.Errorf("generate key for %s: %w", minionID, err)
+	}
+	if err := r.writeBootstrapSecret(ctx, vm, minionID, pair, masterPub); err != nil {
+		return "", err
+	}
+	if !controllerutil.ContainsFinalizer(vm, saltFinalizer) {
+		fp := client.MergeFrom(vm.DeepCopy())
+		controllerutil.AddFinalizer(vm, saltFinalizer)
+		if err := r.patchVM(ctx, vm, fp); err != nil {
+			return "", err
 		}
 	}
-	return nil, nil
+	sent, err := json.Marshal([]string{pair.Pub})
+	if err != nil {
+		return "", err
+	}
+	if err := r.patchAnnotations(ctx, vm, map[string]string{
+		AnnotationMinionPublicKeys: string(sent),
+		AnnotationMinionID:         minionID,
+	}); err != nil {
+		return "", err
+	}
+	return pair.Pub, nil
+}
+
+func (r *VirtualMachineReconciler) checkStaleKey(
+	ctx context.Context,
+	vm *unstructured.Unstructured,
+	cfg *saltv1alpha1.SaltKeyConfig,
+	saltClient salt.Client,
+	minionID string,
+	requeueAfter time.Duration,
+) (ctrl.Result, bool, error) {
+	log := logf.FromContext(ctx)
+	since := vm.GetAnnotations()[AnnotationStaleKeySince]
+	conflict := since != "" && vm.GetAnnotations()[AnnotationKeyStatus] == keyStatusFailed
+	states, err := saltClient.KeyStates(ctx, minionID)
+	if err != nil {
+		if conflict {
+			log.Error(err, "Could not read the key state, checking again later", "name", vm.GetName(), "minionID", minionID)
+			return ctrl.Result{RequeueAfter: staleKeyRecheck}, true, nil
+		}
+		log.Error(err, "Could not read the key state, preseeding anyway", "name", vm.GetName(), "minionID", minionID)
+		return ctrl.Result{}, false, nil
+	}
+	if !slices.Contains(states, "accepted") {
+		if since == "" {
+			return ctrl.Result{}, false, nil
+		}
+		if err := r.removeAnnotation(ctx, vm, AnnotationStaleKeySince, AnnotationKeyStatus, AnnotationMatchMethod); err != nil {
+			return ctrl.Result{}, true, err
+		}
+		if conflict {
+			r.Recorder.Event(vm, corev1.EventTypeNormal, "SaltKeyConflictResolved",
+				fmt.Sprintf("No accepted key is left for minion %q, generating its key", minionID))
+		}
+		return ctrl.Result{}, false, nil
+	}
+	seen, err := time.Parse(time.RFC3339, since)
+	if err != nil {
+		log.Info("Minion ID already has an accepted key, waiting before failing",
+			"name", vm.GetName(), "minionID", minionID, "grace", staleKeyGrace)
+		now := time.Now().UTC().Format(time.RFC3339)
+		return ctrl.Result{RequeueAfter: requeueAfter}, true,
+			r.patchAnnotations(ctx, vm, map[string]string{AnnotationStaleKeySince: now})
+	}
+	if adopted, err := r.readoptMinion(ctx, vm, cfg, saltClient, minionID); adopted || err != nil {
+		return ctrl.Result{RequeueAfter: requeueAfter}, true, err
+	}
+	if time.Since(seen) < staleKeyGrace {
+		return ctrl.Result{RequeueAfter: requeueAfter}, true, nil
+	}
+	if conflict {
+		return ctrl.Result{RequeueAfter: staleKeyRecheck}, true, nil
+	}
+	if err := r.clearBootstrapKey(ctx, vm); err != nil {
+		return ctrl.Result{}, true, err
+	}
+	if err := r.patchAnnotations(ctx, vm, map[string]string{
+		AnnotationKeyStatus:   keyStatusFailed,
+		AnnotationMatchMethod: matchMethodPreseed,
+	}); err != nil {
+		return ctrl.Result{}, true, err
+	}
+	r.Recorder.Event(vm, corev1.EventTypeWarning, "SaltKeyConflict",
+		fmt.Sprintf("The Salt master already has an accepted key for minion %q that the operator did not send "+
+			"for this VM, and no minion with this VM's IP answers with it, so no key was generated. If this VM "+
+			"was managed before and lost its SaltMinion record, start its minion and the operator takes it over "+
+			"again. If a live host uses this minion ID, rename the VM. If the key is stale, as from an earlier VM "+
+			"of this name that is gone, delete it with salt-key -d %s and the operator continues within a minute",
+			minionID, minionID))
+	return ctrl.Result{RequeueAfter: staleKeyRecheck}, true, nil
+}
+
+func (r *VirtualMachineReconciler) readoptMinion(
+	ctx context.Context,
+	vm *unstructured.Unstructured,
+	cfg *saltv1alpha1.SaltKeyConfig,
+	saltClient salt.Client,
+	minionID string,
+) (bool, error) {
+	log := logf.FromContext(ctx)
+	ip, _, _ := unstructured.NestedString(vm.Object, "status", "network", "primaryIP4")
+	if ip == "" {
+		return false, nil
+	}
+	ips, err := saltClient.MinionIPs(ctx, minionID)
+	if err != nil {
+		log.Error(err, "Could not read the minion's IPs, not taking it over", "name", vm.GetName(), "minionID", minionID)
+		return false, nil
+	}
+	if !slices.Contains(ips, ip) {
+		return false, nil
+	}
+	jid, answered, err := r.probePreseededMinion(ctx, vm, cfg, minionID, true)
+	if err != nil || !answered {
+		return false, err
+	}
+	if err := r.clearBootstrapKey(ctx, vm); err != nil {
+		return false, err
+	}
+	if err := r.writeEvidence(ctx, vm, map[string]string{
+		AnnotationKeyStatus:   keyStatusAccepted,
+		AnnotationAcceptedAt:  time.Now().UTC().Format(time.RFC3339),
+		AnnotationMinionID:    minionID,
+		AnnotationMatchMethod: matchMethodPreseed,
+		AnnotationKeyCleared:  annotationTrue,
+	}, []string{AnnotationStaleKeySince, AnnotationProbeJID, AnnotationProbeAt}); err != nil {
+		return false, err
+	}
+	log.Info("Took over a minion whose SaltMinion record was missing", "name", vm.GetName(), "minionID", minionID, "ip", ip)
+	r.Recorder.Event(vm, corev1.EventTypeNormal, "SaltMinionReadopted", withJID(fmt.Sprintf(
+		"Minion %q answered test.ping and reports this VM's IP %s with the key the master already accepted, "+
+			"so the operator manages it again without a new key and has removed any private key left in Secret %s", minionID, ip, vm.GetName()+bootstrapSecretSuffix), jid))
+	return true, nil
+}
+
+func (r *VirtualMachineReconciler) masterPublicKey(ctx context.Context, cfg *saltv1alpha1.SaltKeyConfig) (string, error) {
+	conn, err := raasconn.Resolve(ctx, r.Client, cfg, r.DefaultConnection)
+	if err != nil {
+		return "", err
+	}
+	if conn.MasterPubKey == "" {
+		return "", errMasterPublicKeyMissing
+	}
+	return conn.MasterPubKey, nil
+}
+
+var errMasterPublicKeyMissing = errors.New("keyAcceptance preseed needs masterPublicKey in the RaaS connection, " +
+	"which raas-setup prints, or use keyAcceptance: discovery, which needs no master key")
+
+func sentPublicKeys(vm *unstructured.Unstructured) []string {
+	var keys []string
+	if raw := vm.GetAnnotations()[AnnotationMinionPublicKeys]; raw != "" {
+		_ = json.Unmarshal([]byte(raw), &keys)
+	}
+	return keys
+}
+
+func minionIDFor(vm *unstructured.Unstructured) string {
+	return vm.GetNamespace() + "." + vm.GetName()
+}
+
+func (r *VirtualMachineReconciler) refuseVMName(ctx context.Context, vm *unstructured.Unstructured, problems []string) error {
+	if vm.GetAnnotations()[AnnotationKeyStatus] == keyStatusFailed {
+		return nil
+	}
+	if err := r.patchAnnotations(ctx, vm, map[string]string{AnnotationKeyStatus: keyStatusFailed}); err != nil {
+		return err
+	}
+	r.Recorder.Event(vm, corev1.EventTypeWarning, "SaltVMNameInvalid",
+		fmt.Sprintf("No key generated: the minion ID is <namespace>.<vm name>, so the VM name %q must be a DNS label, "+
+			"at most 63 lower case letters, digits and hyphens with no dot (%s). Recreate the VM under such a name",
+			vm.GetName(), strings.Join(problems, ", ")))
+	return nil
 }
 
 func (r *VirtualMachineReconciler) writeBootstrapSecret(
@@ -521,18 +814,145 @@ func (r *VirtualMachineReconciler) writeBootstrapSecret(
 func (r *VirtualMachineReconciler) markPreseedAccepted(
 	ctx context.Context,
 	vm *unstructured.Unstructured,
+	message string,
 	requeueAfter time.Duration,
 ) (ctrl.Result, error) {
-	minionID := vm.GetAnnotations()[AnnotationMinionID]
 	if err := r.patchAnnotations(ctx, vm, map[string]string{
 		AnnotationKeyStatus:  keyStatusAccepted,
 		AnnotationAcceptedAt: time.Now().UTC().Format(time.RFC3339),
 	}); err != nil {
 		return ctrl.Result{}, err
 	}
-	r.Recorder.Event(vm, corev1.EventTypeNormal, "SaltKeyAccepted",
-		fmt.Sprintf("VM running with the preseeded key for minion %q", minionID))
+	r.Recorder.Event(vm, corev1.EventTypeNormal, "SaltKeyAccepted", message)
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+func (r *VirtualMachineReconciler) waitPreseededMinion(
+	ctx context.Context,
+	vm *unstructured.Unstructured,
+	cfg *saltv1alpha1.SaltKeyConfig,
+	powerState string,
+	elapsed, acceptTimeout, requeueAfter time.Duration,
+) (ctrl.Result, error) {
+	minionID := vm.GetAnnotations()[AnnotationMinionID]
+	timedOut := elapsed >= acceptTimeout
+	probe := !timedOut && powerState != "PoweredOff" && elapsed >= preseedProbeDelay
+	jid, answered, err := r.probePreseededMinion(ctx, vm, cfg, minionID, probe)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if answered {
+		return r.markPreseedAccepted(ctx, vm, withJID(fmt.Sprintf(
+			"Minion %q answered test.ping with the preseeded key before the VM status showed an IP", minionID), jid),
+			requeueAfter)
+	}
+	if !timedOut {
+		wait := preseedProbeInterval
+		if elapsed < preseedProbeDelay {
+			wait = preseedProbeDelay - elapsed
+		}
+		logf.FromContext(ctx).Info("Waiting for VM to be running with an IP or for its minion to answer",
+			"name", vm.GetName(), "minionID", minionID, "powerState", powerState)
+		return ctrl.Result{RequeueAfter: wait}, nil
+	}
+	if err := r.patchAnnotations(ctx, vm, map[string]string{AnnotationKeyStatus: keyStatusTimedOut}); err != nil {
+		return ctrl.Result{}, err
+	}
+	r.Recorder.Event(vm, corev1.EventTypeWarning, "SaltKeyTimeout",
+		fmt.Sprintf("VM not running with an IP and its minion not answering %s after creation in vSphere, private key cleared, "+
+			"the operator keeps pinging the minion until %s after creation", acceptTimeout, lateProbeLimit))
+	return ctrl.Result{RequeueAfter: utilwait.Jitter(preseedProbeDelay, 0.1)}, nil
+}
+
+func lateProbeInterval(sinceTimeout time.Duration) time.Duration {
+	return min(max(sinceTimeout, preseedProbeDelay), lateProbeMaxInterval)
+}
+
+func (r *VirtualMachineReconciler) watchLateMinion(
+	ctx context.Context,
+	vm *unstructured.Unstructured,
+	cfg *saltv1alpha1.SaltKeyConfig,
+	powerState string,
+	elapsed, acceptTimeout time.Duration,
+) (ctrl.Result, error) {
+	minionID := vm.GetAnnotations()[AnnotationMinionID]
+	if elapsed >= lateProbeLimit {
+		if err := r.patchAnnotations(ctx, vm, map[string]string{AnnotationKeyStatus: keyStatusFailed}); err != nil {
+			return ctrl.Result{}, err
+		}
+		r.Recorder.Event(vm, corev1.EventTypeWarning, "SaltKeyTimeout",
+			fmt.Sprintf("Minion %q did not answer test.ping within %s after creation in vSphere, recreate the VM for a new key",
+				minionID, lateProbeLimit))
+		return ctrl.Result{}, nil
+	}
+	sinceTimeout := elapsed - acceptTimeout
+	next := lateProbeInterval(sinceTimeout)
+	due := true
+	if at, err := time.Parse(time.RFC3339, vm.GetAnnotations()[AnnotationProbeAt]); err == nil {
+		sinceProbe := time.Since(at)
+		if remaining := lateProbeInterval(sinceTimeout-sinceProbe) - sinceProbe; remaining > 0 {
+			due, next = false, remaining
+		}
+	}
+	probe := due && powerState != "PoweredOff"
+	jid, answered, err := r.probePreseededMinion(ctx, vm, cfg, minionID, probe)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if answered {
+		return r.markPreseedAccepted(ctx, vm, withJID(fmt.Sprintf(
+			"Minion %q answered test.ping with the preseeded key after acceptTimeout %s", minionID, acceptTimeout), jid),
+			parseDurationOrDefault(cfg.Spec.RequeueInterval, 30*time.Second))
+	}
+	if probe {
+		next = preseedProbeInterval
+		logf.FromContext(ctx).Info("Pinged a minion that had not answered by acceptTimeout",
+			"name", vm.GetName(), "minionID", minionID, "sinceTimeout", sinceTimeout.Round(time.Second))
+	}
+	return ctrl.Result{RequeueAfter: min(utilwait.Jitter(next, 0.1), lateProbeLimit-elapsed)}, nil
+}
+
+func (r *VirtualMachineReconciler) probePreseededMinion(
+	ctx context.Context,
+	vm *unstructured.Unstructured,
+	cfg *saltv1alpha1.SaltKeyConfig,
+	minionID string,
+	probe bool,
+) (string, bool, error) {
+	lastJID := vm.GetAnnotations()[AnnotationProbeJID]
+	if lastJID == "" && !probe {
+		return "", false, nil
+	}
+	saltClient, err := r.saltClientForVM(ctx, vm, cfg)
+	if err != nil {
+		return "", false, fmt.Errorf("get salt client for %s: %w", vm.GetName(), err)
+	}
+	if lastJID != "" {
+		result, done, err := saltClient.PollJID(ctx, minionID, lastJID)
+		if err != nil {
+			logf.FromContext(ctx).Error(err, "probe poll failed", "name", vm.GetName(), "jid", lastJID)
+		} else if done {
+			if ok, isBool := result.BoolReturn(); isBool && ok {
+				return lastJID, true, nil
+			}
+		}
+	}
+	if !probe {
+		return "", false, nil
+	}
+	dispCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	jid, err := saltClient.DispatchPing(dispCtx, minionID)
+	if err != nil {
+		return "", false, fmt.Errorf("dispatch probe ping to %s: %w", minionID, err)
+	}
+	if err := r.patchAnnotations(ctx, vm, map[string]string{
+		AnnotationProbeJID: jid,
+		AnnotationProbeAt:  time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		return "", false, err
+	}
+	return "", false, nil
 }
 
 func (r *VirtualMachineReconciler) reconcilePostAccept(
@@ -544,7 +964,7 @@ func (r *VirtualMachineReconciler) reconcilePostAccept(
 	requeueAfter time.Duration,
 ) (ctrl.Result, error) {
 	if minionID == "" {
-		logf.FromContext(ctx).Error(nil, "Accepted VM has no minion-id annotation — skipping post-accept", "name", vm.GetName())
+		logf.FromContext(ctx).Error(nil, "Accepted VM has no minion-id annotation, skipping post-accept", "name", vm.GetName())
 		return ctrl.Result{}, nil
 	}
 	switch vm.GetAnnotations()[AnnotationSaltStatus] {
@@ -558,9 +978,14 @@ func (r *VirtualMachineReconciler) reconcilePostAccept(
 		}
 		return r.runPing(ctx, vm, saltClient, minionID, requeueAfter)
 	case "Pinged":
+		if needsKeyProof(vm) && r.keyProofOn(ctx, cfg) {
+			return r.runKeyProof(ctx, vm, saltClient, minionID, requeueAfter)
+		}
 		return r.runRefreshPillar(ctx, vm, saltClient, minionID, requeueAfter)
-	case "PillarRefreshed":
-		return r.runDispatchHighstate(ctx, vm, saltClient, minionID, requeueAfter)
+	case saltStatusKeyProven:
+		return r.runRefreshPillar(ctx, vm, saltClient, minionID, requeueAfter)
+	case saltStatusPillarRefreshed:
+		return r.runDispatchHighstate(ctx, vm, saltClient, cfg, minionID, requeueAfter)
 	case saltStatusHighstateDispatched:
 		return r.runPollHighstate(ctx, vm, saltClient, minionID,
 			vm.GetAnnotations()[AnnotationHighstateJID], requeueAfter)
@@ -571,6 +996,139 @@ func (r *VirtualMachineReconciler) reconcilePostAccept(
 	}
 }
 
+func (r *VirtualMachineReconciler) keyProofOn(ctx context.Context, cfg *saltv1alpha1.SaltKeyConfig) bool {
+	conn, err := raasconn.Resolve(ctx, r.Client, cfg, r.DefaultConnection)
+	return err != nil || conn.KeyProof
+}
+
+func needsKeyProof(vm *unstructured.Unstructured) bool {
+	return vm.GetAnnotations()[AnnotationMatchMethod] == matchMethodPreseed && len(sentPublicKeys(vm)) > 0
+}
+
+func (r *VirtualMachineReconciler) runKeyProof(
+	ctx context.Context,
+	vm *unstructured.Unstructured,
+	saltClient salt.Client,
+	minionID string,
+	requeueAfter time.Duration,
+) (ctrl.Result, error) {
+	var p pendingStep
+	raw := vm.GetAnnotations()[AnnotationPendingStep]
+	if raw == "" || json.Unmarshal([]byte(raw), &p) != nil || (p.Fun != salt.SyncModulesFun && p.Fun != salt.KeyProofFun) {
+		return r.dispatchProofStep(ctx, vm, saltClient, minionID, salt.SyncModulesFun)
+	}
+	challenge, known := r.proofChallenges.Load(p.JID)
+	if p.Fun == salt.KeyProofFun && !known {
+		return r.dispatchProofStep(ctx, vm, saltClient, minionID, salt.KeyProofFun)
+	}
+	started, _ := time.Parse(time.RFC3339, p.At)
+	result, done, err := saltClient.PollJID(ctx, minionID, p.JID)
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "poll failed", "name", vm.GetName(), "fun", p.Fun, "jid", p.JID)
+	}
+	if !done {
+		if time.Since(started) < postAcceptStepTimeout {
+			return ctrl.Result{RequeueAfter: stepPollInterval}, nil
+		}
+		r.proofChallenges.Delete(p.JID)
+		return r.keyProofFailed(ctx, vm, saltClient, minionID,
+			withJID(fmt.Sprintf("%s: no answer within %s", p.Fun, postAcceptStepTimeout), p.JID), false)
+	}
+	if p.Fun == salt.SyncModulesFun {
+		if !result.Success {
+			return r.keyProofFailed(ctx, vm, saltClient, minionID,
+				withJID(fmt.Sprintf("%s failed: %.200s", p.Fun, result.Return), p.JID), false)
+		}
+		return r.dispatchProofStep(ctx, vm, saltClient, minionID, salt.KeyProofFun)
+	}
+	r.proofChallenges.Delete(p.JID)
+	keys := sentPublicKeys(vm)
+	if err := salt.VerifyKeyProof(keys[len(keys)-1], minionID, challenge.(string), result.Return); err != nil {
+		return r.keyProofFailed(ctx, vm, saltClient, minionID, withJID(err.Error(), p.JID), errors.Is(err, salt.ErrKeyNotHeld))
+	}
+	if err := r.removeAnnotation(ctx, vm, AnnotationPendingStep); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.patchAnnotations(ctx, vm, map[string]string{AnnotationSaltStatus: saltStatusKeyProven}); err != nil {
+		return ctrl.Result{}, err
+	}
+	r.Recorder.Event(vm, corev1.EventTypeNormal, "SaltKeyProven", withJID(fmt.Sprintf(
+		"Minion %q signed the operator's challenge with the key the operator generated for this VM", minionID), p.JID))
+	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+func (r *VirtualMachineReconciler) dispatchProofStep(
+	ctx context.Context,
+	vm *unstructured.Unstructured,
+	saltClient salt.Client,
+	minionID, fun string,
+) (ctrl.Result, error) {
+	dispCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var jid, challenge string
+	var err error
+	if fun == salt.KeyProofFun {
+		if challenge, err = salt.NewKeyProofChallenge(); err != nil {
+			return ctrl.Result{}, err
+		}
+		jid, err = saltClient.DispatchKeyProof(dispCtx, minionID, challenge)
+	} else {
+		jid, err = saltClient.DispatchSyncModules(dispCtx, minionID)
+	}
+	if err != nil {
+		return r.keyProofFailed(ctx, vm, saltClient, minionID, fmt.Sprintf("%s: %v", fun, err), false)
+	}
+	if challenge != "" {
+		r.proofChallenges.Store(jid, challenge)
+	}
+	raw, err := json.Marshal(pendingStep{Fun: fun, JID: jid, At: time.Now().UTC().Format(time.RFC3339)})
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.patchAnnotations(ctx, vm, map[string]string{AnnotationPendingStep: string(raw)}); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: stepPollInterval}, nil
+}
+
+func (r *VirtualMachineReconciler) keyProofFailed(
+	ctx context.Context,
+	vm *unstructured.Unstructured,
+	saltClient salt.Client,
+	minionID, msg string,
+	notHeld bool,
+) (ctrl.Result, error) {
+	if err := r.removeAnnotation(ctx, vm, AnnotationPendingStep); err != nil {
+		return ctrl.Result{}, err
+	}
+	if !notHeld {
+		if acceptedAt, err := time.Parse(time.RFC3339, vm.GetAnnotations()[AnnotationAcceptedAt]); err == nil &&
+			time.Since(acceptedAt) < maxBootstrapDuration {
+			r.Recorder.Event(vm, corev1.EventTypeWarning, "SaltKeyProofRetry",
+				fmt.Sprintf("Key proof for minion %q failed, retrying: %s", minionID, msg))
+			return ctrl.Result{RequeueAfter: 60 * time.Second}, nil
+		}
+		msg += ", so the minion did not prove it holds the operator's key. It must answer vcf_keys.prove, " +
+			"which raas-setup -upload-runner stores and raas-setup -check reports, or set keyProof: off on " +
+			"this connection while its master cannot serve that module"
+	}
+	if states, err := saltClient.KeyStates(ctx, minionID); err == nil && slices.Contains(states, "denied") {
+		msg += ". The master also shows a denied key for this ID, so a different key than the operator's is " +
+			"accepted for it: find the host using this minion ID, then delete the key with salt-key -d " + minionID +
+			" and recreate the VM"
+	}
+	if err := r.patchAnnotations(ctx, vm, map[string]string{
+		AnnotationKeyStatus:  keyStatusFailed,
+		AnnotationSaltStatus: saltStatusFailedKeyProof,
+		AnnotationReady:      annotationFalse,
+	}); err != nil {
+		return ctrl.Result{}, err
+	}
+	r.Recorder.Event(vm, corev1.EventTypeWarning, "SaltKeyNotHeld",
+		fmt.Sprintf("Minion %q is not managed: %s", minionID, msg))
+	return ctrl.Result{}, nil
+}
+
 func (r *VirtualMachineReconciler) runPing(
 	ctx context.Context,
 	vm *unstructured.Unstructured,
@@ -579,28 +1137,25 @@ func (r *VirtualMachineReconciler) runPing(
 	requeueAfter time.Duration,
 ) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
-	log.Info("Running test.ping", "name", vm.GetName(), "minionID", minionID)
-
-	masterBefore, started := masterLastSeen(ctx, saltClient), time.Now()
-	pingCtx, cancel := context.WithTimeout(ctx, postAcceptStepTimeout)
-	defer cancel()
-
-	ok, err := saltClient.TestPing(pingCtx, minionID)
-	if err != nil || !ok {
-		msg := "test.ping returned false"
-		if err != nil {
-			msg = fmt.Sprintf("test.ping: %v", err)
-		}
+	step, err := r.runStep(ctx, vm, saltClient, minionID, "test.ping")
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if step.pending {
+		return ctrl.Result{RequeueAfter: stepPollInterval}, nil
+	}
+	jid := step.jid
+	if !step.ok {
+		msg := step.msg
 		retryReason, failReason := "SaltPingRetry", "SaltPingFailed"
-		if silent := masterSilence(ctx, saltClient, masterBefore, started); silent != "" {
-			msg = silent + ", " + msg
+		if step.masterSilent {
 			retryReason, failReason = eventMasterSilent, eventMasterSilent
 		}
-		log.Error(err, "test.ping failed", "name", vm.GetName(), "minionID", minionID, "detail", msg)
+		log.Error(nil, "test.ping failed", "name", vm.GetName(), "minionID", minionID, "detail", msg)
 
 		if acceptedAt, parseErr := time.Parse(time.RFC3339, vm.GetAnnotations()[AnnotationAcceptedAt]); parseErr == nil {
 			if time.Since(acceptedAt) < maxBootstrapDuration {
-				log.Info("test.ping transient failure — retrying in 60s",
+				log.Info("test.ping transient failure, retrying in 60s",
 					"name", vm.GetName(), "minionID", minionID)
 				r.Recorder.Event(vm, corev1.EventTypeWarning, retryReason,
 					fmt.Sprintf("test.ping failed for minion %q, retrying: %s", minionID, msg))
@@ -610,6 +1165,9 @@ func (r *VirtualMachineReconciler) runPing(
 
 		if cErr := r.clearPreseedKey(ctx, vm, "the failed ping"); cErr != nil {
 			return ctrl.Result{}, cErr
+		}
+		if vm.GetAnnotations()[AnnotationMatchMethod] == matchMethodPreseed {
+			msg += ", if the master's key runner refused the key, the RaaS job in the SaltKeyPreseeded Event gives the reason"
 		}
 		if pErr := r.patchAnnotations(ctx, vm, map[string]string{
 			AnnotationSaltStatus: "Failed/Ping",
@@ -622,15 +1180,47 @@ func (r *VirtualMachineReconciler) runPing(
 	}
 
 	log.Info("test.ping succeeded", "name", vm.GetName(), "minionID", minionID)
-	if err := r.clearPreseedKey(pingCtx, vm, "the first ping"); err != nil {
+	if err := r.clearPreseedKey(ctx, vm, "the first ping"); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := r.patchAnnotations(ctx, vm, map[string]string{AnnotationSaltStatus: "Pinged"}); err != nil {
 		return ctrl.Result{}, err
 	}
 	r.Recorder.Event(vm, corev1.EventTypeNormal, "SaltPingSucceeded",
-		fmt.Sprintf("test.ping succeeded for minion %q", minionID))
+		withJID(fmt.Sprintf("test.ping succeeded for minion %q", minionID), jid))
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+func (r *VirtualMachineReconciler) clearKeyOnTrigger(
+	ctx context.Context,
+	vm *unstructured.Unstructured,
+	acceptTimeout time.Duration,
+	timedOut bool,
+) error {
+	switch {
+	case guestSignalled(vm):
+		return r.clearPreseedKey(ctx, vm, "the guest signal")
+	case timedOut:
+		return r.clearPreseedKey(ctx, vm, "acceptTimeout "+acceptTimeout.String())
+	}
+	return nil
+}
+
+func (r *VirtualMachineReconciler) clearUnmanagedKey(
+	ctx context.Context,
+	vm *unstructured.Unstructured,
+	cfg *saltv1alpha1.SaltKeyConfig,
+) (ctrl.Result, error) {
+	acceptTimeout := parseDurationOrDefault(cfg.Spec.AcceptTimeout, 10*time.Minute)
+	elapsed, created := sinceVSphereCreate(vm)
+	if err := r.clearKeyOnTrigger(ctx, vm, acceptTimeout, created && elapsed >= acceptTimeout); err != nil {
+		return ctrl.Result{}, err
+	}
+	if !created || vm.GetAnnotations()[AnnotationMatchMethod] != matchMethodPreseed ||
+		vm.GetAnnotations()[AnnotationKeyCleared] == annotationTrue {
+		return ctrl.Result{}, nil
+	}
+	return ctrl.Result{RequeueAfter: acceptTimeout - elapsed}, nil
 }
 
 func (r *VirtualMachineReconciler) clearPreseedKey(ctx context.Context, vm *unstructured.Unstructured, trigger string) error {
@@ -653,12 +1243,16 @@ func (r *VirtualMachineReconciler) clearPreseedKey(ctx context.Context, vm *unst
 	return nil
 }
 
-func guestSignalled(vm *unstructured.Unstructured) bool {
+func hasGuestProbe(vm *unstructured.Unstructured) bool {
 	probes, _, _ := unstructured.NestedSlice(vm.Object, "spec", "readinessProbe", "guestInfo")
-	if !slices.ContainsFunc(probes, func(p any) bool {
+	return slices.ContainsFunc(probes, func(p any) bool {
 		m, ok := p.(map[string]any)
 		return ok && m["key"] == guestSignalKey
-	}) {
+	})
+}
+
+func guestSignalled(vm *unstructured.Unstructured) bool {
+	if !hasGuestProbe(vm) {
 		return false
 	}
 	conditions, _, _ := unstructured.NestedSlice(vm.Object, "status", "conditions")
@@ -711,28 +1305,25 @@ func (r *VirtualMachineReconciler) runRefreshPillar(
 	requeueAfter time.Duration,
 ) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
-	log.Info("Running saltutil.refresh_pillar", "name", vm.GetName(), "minionID", minionID)
-
-	masterBefore, started := masterLastSeen(ctx, saltClient), time.Now()
-	rfCtx, cancel := context.WithTimeout(ctx, postAcceptStepTimeout)
-	defer cancel()
-
-	ok, err := saltClient.RefreshPillar(rfCtx, minionID)
-	if err != nil || !ok {
-		msg := "refresh_pillar returned false"
-		if err != nil {
-			msg = fmt.Sprintf("refresh_pillar: %v", err)
-		}
+	step, err := r.runStep(ctx, vm, saltClient, minionID, "saltutil.refresh_pillar")
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if step.pending {
+		return ctrl.Result{RequeueAfter: stepPollInterval}, nil
+	}
+	jid := step.jid
+	if !step.ok {
+		msg := step.msg
 		retryReason, failReason := "SaltPillarRefreshRetry", "SaltPillarRefreshFailed"
-		if silent := masterSilence(ctx, saltClient, masterBefore, started); silent != "" {
-			msg = silent + ", " + msg
+		if step.masterSilent {
 			retryReason, failReason = eventMasterSilent, eventMasterSilent
 		}
-		log.Error(err, "refresh_pillar failed", "name", vm.GetName(), "minionID", minionID, "detail", msg)
+		log.Error(nil, "refresh_pillar failed", "name", vm.GetName(), "minionID", minionID, "detail", msg)
 
 		if acceptedAt, parseErr := time.Parse(time.RFC3339, vm.GetAnnotations()[AnnotationAcceptedAt]); parseErr == nil {
 			if time.Since(acceptedAt) < maxBootstrapDuration {
-				log.Info("refresh_pillar transient failure — retrying in 60s",
+				log.Info("refresh_pillar transient failure, retrying in 60s",
 					"name", vm.GetName(), "minionID", minionID)
 				r.Recorder.Event(vm, corev1.EventTypeWarning, retryReason,
 					fmt.Sprintf("refresh_pillar failed for minion %q, retrying: %s", minionID, msg))
@@ -751,18 +1342,37 @@ func (r *VirtualMachineReconciler) runRefreshPillar(
 	}
 
 	log.Info("refresh_pillar succeeded", "name", vm.GetName(), "minionID", minionID)
-	if err := r.patchAnnotations(ctx, vm, map[string]string{AnnotationSaltStatus: "PillarRefreshed"}); err != nil {
+	if err := r.patchAnnotations(ctx, vm, map[string]string{AnnotationSaltStatus: saltStatusPillarRefreshed}); err != nil {
 		return ctrl.Result{}, err
 	}
 	r.Recorder.Event(vm, corev1.EventTypeNormal, "SaltPillarRefreshed",
-		fmt.Sprintf("refresh_pillar succeeded for minion %q", minionID))
+		withJID(fmt.Sprintf("refresh_pillar succeeded for minion %q", minionID), jid))
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+func (r *VirtualMachineReconciler) dispatchHighstate(
+	ctx context.Context,
+	vm *unstructured.Unstructured,
+	saltClient salt.Client,
+	cfg *saltv1alpha1.SaltKeyConfig,
+	minionID string,
+) (string, error) {
+	conn, err := raasconn.Resolve(ctx, r.Client, cfg, r.DefaultConnection)
+	if err != nil {
+		return "", err
+	}
+	var intentHash string
+	if conn.IntentHash+":" == intentHashVersion {
+		intentHash = computeIntentHash(vm.GetAnnotations())
+	}
+	return saltClient.DispatchHighstate(ctx, minionID, intentHash)
 }
 
 func (r *VirtualMachineReconciler) runDispatchHighstate(
 	ctx context.Context,
 	vm *unstructured.Unstructured,
 	saltClient salt.Client,
+	cfg *saltv1alpha1.SaltKeyConfig,
 	minionID string,
 	requeueAfter time.Duration,
 ) (ctrl.Result, error) {
@@ -772,7 +1382,7 @@ func (r *VirtualMachineReconciler) runDispatchHighstate(
 	dispCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	jid, err := saltClient.DispatchHighstate(dispCtx, minionID)
+	jid, err := r.dispatchHighstate(dispCtx, vm, saltClient, cfg, minionID)
 	if err != nil {
 		log.Error(err, "highstate dispatch failed", "name", vm.GetName(), "minionID", minionID)
 		if pErr := r.patchAnnotations(ctx, vm, map[string]string{
@@ -812,13 +1422,13 @@ func (r *VirtualMachineReconciler) runPollHighstate(
 	log := logf.FromContext(ctx)
 
 	if jid == "" {
-		log.Error(nil, "HighstateDispatched but no JID annotation — requeueing", "name", vm.GetName())
+		log.Error(nil, "HighstateDispatched but no JID annotation, requeueing", "name", vm.GetName())
 		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 
 	result, done, err := saltClient.PollJID(ctx, minionID, jid)
 	if err != nil {
-		log.Error(err, "PollJID transient error — requeueing", "name", vm.GetName(), "jid", jid)
+		log.Error(err, "PollJID transient error, requeueing", "name", vm.GetName(), "jid", jid)
 		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 	if !done {
@@ -846,13 +1456,15 @@ func (r *VirtualMachineReconciler) runPollHighstate(
 		r.Recorder.Event(vm, corev1.EventTypeNormal, "SaltHighstateSuccess",
 			fmt.Sprintf("state.highstate succeeded for minion %q (JID: %s)", minionID, jid))
 		return ctrl.Result{RequeueAfter: requeueAfter}, nil
+	} else if refused := guardRefusal(failedIDs); refused != "" {
+		return r.intentRefused(ctx, vm, minionID, jid, refused, failedStates, failedCount)
 	} else {
 		log.Info("Highstate failed", "name", vm.GetName(), "minionID", minionID,
 			"jid", jid, "retcode", result.Retcode, "failedStates", failedStates)
 		if err := r.patchAnnotations(ctx, vm, map[string]string{
 			AnnotationSaltStatus:            "Failed/Highstate",
 			AnnotationReady:                 annotationFalse,
-			AnnotationHighstateStatus:       "Failed",
+			AnnotationHighstateStatus:       highstateStatusFailed,
 			AnnotationHighstateTime:         now,
 			AnnotationHighstateFailedCount:  strconv.Itoa(failedCount),
 			AnnotationHighstateFailedStates: failedStates,
@@ -863,6 +1475,71 @@ func (r *VirtualMachineReconciler) runPollHighstate(
 			fmt.Sprintf("state.highstate failed for minion %q (JID: %s, retcode: %d, failed: %s)",
 				minionID, jid, result.Retcode, failedStates))
 	}
+	return ctrl.Result{}, nil
+}
+
+func guardRefusal(failedIDs []string) string {
+	for _, key := range failedIDs {
+		if parts := strings.Split(key, "_|-"); len(parts) > 1 &&
+			(parts[1] == stateIntentSkew || parts[1] == stateIntentUnverifiable) {
+			return parts[1]
+		}
+	}
+	return ""
+}
+
+func (r *VirtualMachineReconciler) intentRefused(
+	ctx context.Context,
+	vm *unstructured.Unstructured,
+	minionID, jid, refused, failedStates string,
+	failedCount int,
+) (ctrl.Result, error) {
+	annotations := vm.GetAnnotations()
+	now := time.Now().UTC()
+	if refused == stateIntentSkew {
+		started := now
+		if guardRefusal(strings.Split(annotations[AnnotationHighstateFailedStates], ",")) == stateIntentSkew {
+			if t, err := time.Parse(time.RFC3339, annotations[AnnotationHighstateTime]); err == nil {
+				started = t
+			}
+		}
+		if now.Sub(started) < intentSkewBound {
+			if err := r.patchAnnotations(ctx, vm, map[string]string{
+				AnnotationSaltStatus:            saltStatusPillarRefreshed,
+				AnnotationReady:                 annotationFalse,
+				AnnotationHighstateStatus:       "IntentSkew",
+				AnnotationHighstateTime:         started.Format(time.RFC3339),
+				AnnotationHighstateFailedCount:  strconv.Itoa(failedCount),
+				AnnotationHighstateFailedStates: failedStates,
+			}); err != nil {
+				return ctrl.Result{}, err
+			}
+			r.Recorder.Event(vm, corev1.EventTypeNormal, "SaltIntentSkew", fmt.Sprintf(
+				"the master's pillar for %q is behind the intent the operator dispatched for, highstate %s refused by the pillar guard, "+
+					"dispatching again in %s: %s", minionID, jid, intentSkewRetry, failedStates))
+			return ctrl.Result{RequeueAfter: intentSkewRetry}, nil
+		}
+	}
+	status, reason, msg := "Failed/IntentSkewPersisted", "SaltIntentSkewPersisted", fmt.Sprintf(
+		"the master's pillar for %q still differs from the intent the operator dispatched for after %s, "+
+			"so waiting will not cure it, compare the VM's annotations with its manifest in Git: %s",
+		minionID, intentSkewBound, failedStates)
+	if refused == stateIntentUnverifiable {
+		status, reason, msg = "Failed/IntentUnverifiable", "SaltIntentUnverifiable", fmt.Sprintf(
+			"the pillar guard could not verify the intent hash for %q, the master's ext_pillar publishes no hash or another "+
+				"version than this connection's intentHash: %s", minionID, failedStates)
+	}
+	if err := r.patchAnnotations(ctx, vm, map[string]string{
+		AnnotationSaltStatus:            status,
+		AnnotationReady:                 annotationFalse,
+		AnnotationHighstateStatus:       highstateStatusFailed,
+		AnnotationHighstateTime:         now.Format(time.RFC3339),
+		AnnotationHighstateFailedCount:  strconv.Itoa(failedCount),
+		AnnotationHighstateFailedStates: failedStates,
+	}); err != nil {
+		return ctrl.Result{}, err
+	}
+	r.Recorder.Event(vm, corev1.EventTypeWarning, reason, msg+fmt.Sprintf(" (JID: %s)", jid))
 	return ctrl.Result{}, nil
 }
 
@@ -884,12 +1561,7 @@ func (r *VirtualMachineReconciler) checkReconvergence(
 		if !failed {
 			return ctrl.Result{}, nil
 		}
-		return r.restartFirstChain(ctx, vm, cfg, minionID, requeueAfter)
-	}
-	if !strings.HasPrefix(previousHash, intentHashVersion) {
-		if done, err := r.adoptLegacyIntentHash(ctx, vm, previousHash); done || err != nil {
-			return ctrl.Result{}, err
-		}
+		return r.restartFirstChain(ctx, vm, saltClient, cfg, minionID, requeueAfter)
 	}
 
 	intentChanged := computeIntentHash(annotations) != previousHash
@@ -963,34 +1635,34 @@ func (r *VirtualMachineReconciler) checkReconvergence(
 		markers[AnnotationBulkRetryHandled] = bulkToken
 	}
 
-	return r.runDay2(ctx, vm, saltClient, minionID, markers, requeueAfter)
+	return r.runDay2(ctx, vm, saltClient, cfg, minionID, markers, requeueAfter)
 }
 
 func (r *VirtualMachineReconciler) runDay2(
 	ctx context.Context,
 	vm *unstructured.Unstructured,
 	saltClient salt.Client,
+	cfg *saltv1alpha1.SaltKeyConfig,
 	minionID string,
 	markers map[string]string,
 	requeueAfter time.Duration,
 ) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
-	masterBefore, started := masterLastSeen(ctx, saltClient), time.Now()
-	rfCtx, rfCancel := context.WithTimeout(ctx, postAcceptStepTimeout)
-	defer rfCancel()
-	ok, err := saltClient.RefreshPillar(rfCtx, minionID)
-	if err != nil || !ok {
-		msg := "Day-2 refresh_pillar returned false"
-		if err != nil {
-			msg = fmt.Sprintf("Day-2 refresh_pillar: %v", err)
-		}
+	step, err := r.runStep(ctx, vm, saltClient, minionID, "saltutil.refresh_pillar")
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if step.pending {
+		return ctrl.Result{RequeueAfter: stepPollInterval}, nil
+	}
+	if !step.ok {
+		msg := "Day-2 " + step.msg
 		failReason := "SaltDay2PillarFailed"
-		if silent := masterSilence(ctx, saltClient, masterBefore, started); silent != "" {
-			msg = silent + ", " + msg
+		if step.masterSilent {
 			failReason = eventMasterSilent
 		}
-		log.Error(err, "Day-2 refresh_pillar failed", "name", vm.GetName(), "minionID", minionID, "detail", msg)
+		log.Error(nil, "Day-2 refresh_pillar failed", "name", vm.GetName(), "minionID", minionID, "detail", msg)
 		if pErr := r.patchAnnotations(ctx, vm, withMarkers(markers, map[string]string{
 			AnnotationSaltStatus: "Failed/PillarRefresh",
 			AnnotationReady:      annotationFalse,
@@ -1003,7 +1675,7 @@ func (r *VirtualMachineReconciler) runDay2(
 
 	dispCtx, dispCancel := context.WithTimeout(ctx, 30*time.Second)
 	defer dispCancel()
-	jid, err := saltClient.DispatchHighstate(dispCtx, minionID)
+	jid, err := r.dispatchHighstate(dispCtx, vm, saltClient, cfg, minionID)
 	if err != nil {
 		log.Error(err, "Day-2 highstate dispatch failed", "name", vm.GetName(), "minionID", minionID)
 		if pErr := r.patchAnnotations(ctx, vm, withMarkers(markers, map[string]string{
@@ -1031,6 +1703,111 @@ func (r *VirtualMachineReconciler) runDay2(
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
+type pendingStep struct {
+	Fun        string `json:"fun"`
+	JID        string `json:"jid"`
+	At         string `json:"at"`
+	MasterSeen string `json:"masterSeen,omitempty"`
+}
+
+type stepResult struct {
+	pending      bool
+	ok           bool
+	jid          string
+	msg          string
+	masterSilent bool
+}
+
+func (r *VirtualMachineReconciler) runStep(
+	ctx context.Context,
+	vm *unstructured.Unstructured,
+	saltClient salt.Client,
+	minionID, fun string,
+) (stepResult, error) {
+	log := logf.FromContext(ctx)
+	var p pendingStep
+	if raw := vm.GetAnnotations()[AnnotationPendingStep]; raw == "" || json.Unmarshal([]byte(raw), &p) != nil || p.Fun != fun {
+		return r.dispatchStep(ctx, vm, saltClient, minionID, fun)
+	}
+	started, _ := time.Parse(time.RFC3339, p.At)
+	result, done, err := saltClient.PollJID(ctx, minionID, p.JID)
+	if err != nil {
+		log.Error(err, "poll failed", "name", vm.GetName(), "fun", fun, "jid", p.JID)
+	}
+	var res stepResult
+	switch {
+	case done:
+		b, isBool := result.BoolReturn()
+		res = stepResult{ok: isBool && b, jid: p.JID, msg: withJID(fun+" returned false", p.JID)}
+		if !isBool {
+			res.msg = withJID(fmt.Sprintf("%s: unexpected non-boolean return (raw: %s)", fun, result.Return), p.JID)
+		}
+	case time.Since(started) < postAcceptStepTimeout:
+		return stepResult{pending: true}, nil
+	default:
+		res = stepResult{jid: p.JID, msg: withJID(fmt.Sprintf("%s: no answer within %s", fun, postAcceptStepTimeout), p.JID)}
+	}
+	if !res.ok {
+		if silent := masterSilence(ctx, saltClient, p.MasterSeen, started); silent != "" {
+			res.msg = silent + ", " + res.msg
+			res.masterSilent = true
+		}
+	}
+	return res, r.removeAnnotation(ctx, vm, AnnotationPendingStep)
+}
+
+func (r *VirtualMachineReconciler) dispatchStep(
+	ctx context.Context,
+	vm *unstructured.Unstructured,
+	saltClient salt.Client,
+	minionID, fun string,
+) (stepResult, error) {
+	logf.FromContext(ctx).Info("Dispatching "+fun, "name", vm.GetName(), "minionID", minionID)
+	dispatch := saltClient.DispatchPing
+	if fun == "saltutil.refresh_pillar" {
+		dispatch = saltClient.DispatchRefreshPillar
+	}
+	masterSeen, at := masterLastSeen(ctx, saltClient), time.Now().UTC()
+	dispCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	jid, err := dispatch(dispCtx, minionID)
+	if err != nil {
+		return stepResult{msg: fmt.Sprintf("%s: %v", fun, err)}, nil
+	}
+	raw, err := json.Marshal(pendingStep{Fun: fun, JID: jid, At: at.Format(time.RFC3339), MasterSeen: masterSeen})
+	if err != nil {
+		return stepResult{}, err
+	}
+	if err := r.patchAnnotations(ctx, vm, map[string]string{AnnotationPendingStep: string(raw)}); err != nil {
+		return stepResult{}, err
+	}
+	return stepResult{pending: true, jid: jid}, nil
+}
+
+func (r *VirtualMachineReconciler) removeAnnotation(ctx context.Context, vm *unstructured.Unstructured, keys ...string) error {
+	annotations := vm.GetAnnotations()
+	present := slices.DeleteFunc(slices.Clone(keys), func(k string) bool {
+		_, ok := annotations[k]
+		return !ok
+	})
+	evidence := slices.DeleteFunc(slices.Clone(present), func(k string) bool { return !isEvidence(k) })
+	other := slices.DeleteFunc(present, isEvidence)
+	if len(other) > 0 {
+		patch := client.MergeFrom(vm.DeepCopy())
+		for _, k := range other {
+			delete(annotations, k)
+		}
+		vm.SetAnnotations(annotations)
+		if err := r.patchVM(ctx, vm, patch); err != nil {
+			return err
+		}
+	}
+	if len(evidence) == 0 {
+		return nil
+	}
+	return r.writeEvidence(ctx, vm, nil, evidence)
+}
+
 func masterLastSeen(ctx context.Context, c salt.Client) string {
 	seen, err := c.MasterLastSeen(ctx)
 	if err != nil {
@@ -1054,6 +1831,7 @@ func withMarkers(markers, patch map[string]string) map[string]string {
 func (r *VirtualMachineReconciler) restartFirstChain(
 	ctx context.Context,
 	vm *unstructured.Unstructured,
+	saltClient salt.Client,
 	cfg *saltv1alpha1.SaltKeyConfig,
 	minionID string,
 	requeueAfter time.Duration,
@@ -1074,6 +1852,16 @@ func (r *VirtualMachineReconciler) restartFirstChain(
 	logf.FromContext(ctx).Info("Retry requested before the first highstate, restarting the Salt chain",
 		"name", vm.GetName(), "minionID", minionID, "from", annotations[AnnotationSaltStatus],
 		"retryRequested", retryRequested, "bulkRetry", bulkChanged)
+	msg := fmt.Sprintf("Re-running the Salt chain for minion %q after a failure before its first highstate", minionID)
+	if keys := sentPublicKeys(vm); len(keys) > 0 {
+		keyCtx, cancel := context.WithTimeout(ctx, postAcceptStepTimeout)
+		defer cancel()
+		jid, err := saltClient.PreacceptKey(keyCtx, minionID, keys[len(keys)-1])
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("resend key for %s: %w", minionID, err)
+		}
+		msg = withJID(msg+", with its key resent to the master's key runner", jid)
+	}
 	patch := map[string]string{
 		AnnotationSaltStatus: "",
 		AnnotationReady:      annotationFalse,
@@ -1087,8 +1875,7 @@ func (r *VirtualMachineReconciler) restartFirstChain(
 	if err := r.patchAnnotations(ctx, vm, patch); err != nil {
 		return ctrl.Result{}, err
 	}
-	r.Recorder.Event(vm, corev1.EventTypeNormal, "SaltReconvergenceRequested",
-		fmt.Sprintf("Re-running the Salt chain for minion %q after a failure before its first highstate", minionID))
+	r.Recorder.Event(vm, corev1.EventTypeNormal, "SaltReconvergenceRequested", msg)
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
@@ -1113,30 +1900,6 @@ func computeIntentHash(annotations map[string]string) string {
 	return intentHashVersion + hex.EncodeToString(h[:8])
 }
 
-func computeLegacyRolesHash(roles string) string {
-	h := sha256.Sum256([]byte(roles))
-	return hex.EncodeToString(h[:8])
-}
-
-func (r *VirtualMachineReconciler) adoptLegacyIntentHash(
-	ctx context.Context,
-	vm *unstructured.Unstructured,
-	storedHash string,
-) (bool, error) {
-	annotations := vm.GetAnnotations()
-	if computeLegacyRolesHash(annotations[AnnotationRoles]) != storedHash {
-		return false, nil
-	}
-	logf.FromContext(ctx).Info("Migrating pre-upgrade intent hash without dispatching",
-		"name", vm.GetName())
-	if err := r.patchAnnotations(ctx, vm, map[string]string{
-		AnnotationRolesHash: computeIntentHash(annotations),
-	}); err != nil {
-		return true, err
-	}
-	return true, nil
-}
-
 func (r *VirtualMachineReconciler) reconcileDelete(
 	ctx context.Context,
 	vm *unstructured.Unstructured,
@@ -1145,23 +1908,24 @@ func (r *VirtualMachineReconciler) reconcileDelete(
 	log := logf.FromContext(ctx)
 
 	minionID := vm.GetAnnotations()[AnnotationMinionID]
-	if minionID == "" {
-		return ctrl.Result{}, nil
-	}
-	if vm.GetAnnotations()[AnnotationKeyStatus] == keyStatusDeleted {
+	if minionID == "" || vm.GetAnnotations()[AnnotationKeyStatus] == keyStatusDeleted {
 		return r.removeSaltFinalizer(ctx, vm)
 	}
 
-	saltClient, err := r.saltClientFromConfig(ctx, cfg)
+	saltClient, err := r.saltClientForVM(ctx, vm, cfg)
 	if err != nil {
 		log.Error(err, "Could not get salt client for key deletion, skipping", "name", vm.GetName())
 		return ctrl.Result{}, nil
 	}
 
-	deleteErr := saltClient.DeleteKey(ctx, minionID)
+	deleteJID, deleteErr := r.deleteMinionKey(ctx, vm, saltClient, minionID)
 	status := keyStatusDeleted
 	eventType, reason := corev1.EventTypeNormal, "SaltKeyDeleted"
 	eventMsg := fmt.Sprintf("Salt key deleted for minion %q", minionID)
+	if deletesByRunner(vm) {
+		eventMsg = fmt.Sprintf("Salt key delete jobs sent for minion %q, the key runner deletes the accepted key "+
+			"if it matches a recorded public key", minionID)
+	}
 	if deleteErr != nil {
 		log.Error(deleteErr, "Could not delete Salt key (fire-and-forget)", "name", vm.GetName(), "minionID", minionID)
 		status = "DeleteFailed"
@@ -1172,8 +1936,33 @@ func (r *VirtualMachineReconciler) reconcileDelete(
 	}
 
 	_ = r.patchAnnotations(ctx, vm, map[string]string{AnnotationKeyStatus: status})
-	r.Recorder.Event(vm, eventType, reason, eventMsg)
+	r.Recorder.Event(vm, eventType, reason, withJID(eventMsg, deleteJID))
 	return r.removeSaltFinalizer(ctx, vm)
+}
+
+func (r *VirtualMachineReconciler) deleteMinionKey(
+	ctx context.Context,
+	vm *unstructured.Unstructured,
+	saltClient salt.Client,
+	minionID string,
+) (string, error) {
+	if !deletesByRunner(vm) {
+		return saltClient.DeleteKey(ctx, minionID)
+	}
+	var jids []string
+	var errs []error
+	for _, pub := range slices.Backward(sentPublicKeys(vm)) {
+		jid, err := saltClient.DeleteKeyWithPub(ctx, minionID, pub)
+		if jid != "" {
+			jids = append(jids, jid)
+		}
+		errs = append(errs, err)
+	}
+	return strings.Join(jids, ", "), errors.Join(errs...)
+}
+
+func deletesByRunner(vm *unstructured.Unstructured) bool {
+	return len(sentPublicKeys(vm)) > 0
 }
 
 func (r *VirtualMachineReconciler) removeSaltFinalizer(
@@ -1227,6 +2016,14 @@ func (r *VirtualMachineReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(
 			&saltv1alpha1.SaltKeyConfig{},
 			handler.EnqueueRequestsFromMapFunc(r.saltKeyConfigToVMs),
+		).
+		Watches(
+			&saltv1alpha1.SaltMinion{},
+			&handler.EnqueueRequestForObject{},
+			builder.WithPredicates(predicate.Funcs{
+				UpdateFunc:  func(event.UpdateEvent) bool { return false },
+				GenericFunc: func(event.GenericEvent) bool { return false },
+			}),
 		).
 		Named("virtualmachine")
 	if r.MaxConcurrentReconciles > 0 {
@@ -1325,26 +2122,59 @@ func (r *VirtualMachineReconciler) saltClientFromConfig(
 	ctx context.Context,
 	cfg *saltv1alpha1.SaltKeyConfig,
 ) (salt.Client, error) {
+	cache := r.getCache()
 	key := types.NamespacedName{Name: cfg.Name, Namespace: cfg.Namespace}
-	if cl, ok := r.getCache().get(key, cfg.ResourceVersion); ok {
-		return cl, nil
+	if lk, ok := cache.connection(key, cfg.ResourceVersion); ok {
+		if cl, ok := cache.client(lk); ok {
+			return cl, nil
+		}
 	}
 
 	conn, err := raasconn.Resolve(ctx, r.Client, cfg, r.DefaultConnection)
 	if err != nil {
 		return nil, err
 	}
+	lk := loginKeyOf(*conn)
+	if cl, ok := cache.client(lk); ok {
+		cache.remember(key, cfg.ResourceVersion, lk, cl)
+		return cl, nil
+	}
 
-	cl := r.SaltClientFactory(conn.URL, conn.Username, conn.Password, conn.MasterID, conn.SkipTLSVerify, logf.FromContext(ctx))
-
-	loginCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	if err := cl.Login(loginCtx); err != nil {
+	if err := cache.rejectedFor(lk); err != nil {
 		return nil, fmt.Errorf("salt login for %s/%s: %w", cfg.Namespace, cfg.Name, err)
 	}
 
-	r.getCache().set(key, cfg.ResourceVersion, cl)
+	v, err, _ := cache.logins.Do(lk.flightKey(), func() (any, error) {
+		cl := r.SaltClientFactory(lk.url, lk.username, lk.password, lk.masterID, lk.skipTLSVerify, lk.caBundle,
+			logf.FromContext(ctx))
+		if err := cl.Login(context.WithoutCancel(ctx)); err != nil {
+			if errors.Is(err, salt.ErrLoginRejected) {
+				cache.reject(lk, err)
+			}
+			return nil, err
+		}
+		return cl, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("salt login for %s/%s: %w", cfg.Namespace, cfg.Name, err)
+	}
+
+	cl := v.(salt.Client)
+	cache.remember(key, cfg.ResourceVersion, lk, cl)
 	return cl, nil
+}
+
+func (r *VirtualMachineReconciler) saltClientForVM(
+	ctx context.Context,
+	vm *unstructured.Unstructured,
+	cfg *saltv1alpha1.SaltKeyConfig,
+) (salt.Client, error) {
+	cl, err := r.saltClientFromConfig(ctx, cfg)
+	if errors.Is(err, salt.ErrLoginRejected) {
+		r.Recorder.Event(vm, corev1.EventTypeWarning, "SaltLoginRejected",
+			fmt.Sprintf("RaaS rejected the username or password of %s/%s, check the RaaS credentials", cfg.Namespace, cfg.Name))
+	}
+	return cl, err
 }
 
 func (r *VirtualMachineReconciler) patchAnnotations(
@@ -1352,14 +2182,30 @@ func (r *VirtualMachineReconciler) patchAnnotations(
 	vm *unstructured.Unstructured,
 	additions map[string]string,
 ) error {
-	patch := client.MergeFrom(vm.DeepCopy())
-	annotations := vm.GetAnnotations()
-	if annotations == nil {
-		annotations = make(map[string]string)
+	evidence, other := make(map[string]string), make(map[string]string)
+	for k, v := range additions {
+		if isEvidence(k) {
+			evidence[k] = v
+		} else {
+			other[k] = v
+		}
 	}
-	maps.Copy(annotations, additions)
-	vm.SetAnnotations(annotations)
-	return r.Patch(ctx, vm, patch)
+	if len(other) > 0 {
+		patch := client.MergeFrom(vm.DeepCopy())
+		annotations := vm.GetAnnotations()
+		if annotations == nil {
+			annotations = make(map[string]string)
+		}
+		maps.Copy(annotations, other)
+		vm.SetAnnotations(annotations)
+		if err := r.patchVM(ctx, vm, patch); err != nil {
+			return err
+		}
+	}
+	if len(evidence) == 0 {
+		return nil
+	}
+	return r.writeEvidence(ctx, vm, evidence, nil)
 }
 
 func enforcementDue(cfg *saltv1alpha1.SaltKeyConfig, uid, lastHighstate string, now time.Time) (bool, time.Duration) {
@@ -1404,4 +2250,11 @@ func parseDurationOrDefault(s string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return d
+}
+
+func withJID(msg, jid string) string {
+	if jid == "" {
+		return msg
+	}
+	return fmt.Sprintf("%s (JID: %s)", msg, jid)
 }

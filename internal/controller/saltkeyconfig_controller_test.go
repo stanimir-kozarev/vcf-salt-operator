@@ -6,6 +6,8 @@ package controller
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -103,6 +105,35 @@ var _ = Describe("SaltKeyConfig Controller", func() {
 		})
 	})
 
+	Context("Preseed master key", func() {
+		It("should be Ready=False until the connection holds masterPublicKey, and Ready for discovery without it", func() {
+			makeSecret("creds", map[string][]byte{"username": []byte("admin"), "password": []byte("secret")})
+			cfg := makeCfg("creds", "10m", "30s")
+			Expect(string(findReadyCondition(reconcileCfg(ctx, ns)).Status)).To(Equal("True"))
+
+			patch := client.MergeFrom(cfg.DeepCopy())
+			cfg.Spec.KeyAcceptance = saltv1alpha1.KeyAcceptancePreseed
+			Expect(k8sClient.Patch(ctx, cfg, patch)).To(Succeed())
+			_, err := saltCfgReconciler().Reconcile(ctx, reconcile.Request{
+				NamespacedName: types.NamespacedName{Name: "salt-config", Namespace: ns},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			result := &saltv1alpha1.SaltKeyConfig{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cfg), result)).To(Succeed())
+			cond := findReadyCondition(result)
+			Expect(string(cond.Status)).To(Equal("False"))
+			Expect(cond.Reason).To(Equal(ReasonMasterKeyMissing))
+			Expect(cond.Message).To(ContainSubstring("masterPublicKey"))
+			Expect(cond.Message).To(ContainSubstring("keyAcceptance: discovery"))
+
+			creds := &corev1.Secret{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "creds", Namespace: ns}, creds)).To(Succeed())
+			creds.Data["masterPublicKey"] = []byte(sharedMasterPub())
+			Expect(k8sClient.Update(ctx, creds)).To(Succeed())
+			Expect(findReadyCondition(reconcileCfg(ctx, ns)).Reason).To(Equal(ReasonReady))
+		})
+	})
+
 	Context("Default connection", func() {
 		var opNS string
 
@@ -141,6 +172,30 @@ var _ = Describe("SaltKeyConfig Controller", func() {
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "salt-config", Namespace: ns}, result)).To(Succeed())
 			return findReadyCondition(result)
 		}
+
+		It("should name the platform connection a tenant namespace uses", func() {
+			tenant := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "raas-connection-acme", Namespace: opNS},
+				Data: map[string][]byte{
+					"url": []byte("https://raas.platform"), "masterID": []byte("master-acme"),
+					"username": []byte("u"), "password": []byte("p"), "namespaces": []byte(ns),
+				},
+			}
+			Expect(k8sClient.Create(ctx, tenant)).To(Succeed())
+			cfg := &saltv1alpha1.SaltKeyConfig{ObjectMeta: metav1.ObjectMeta{Name: "salt-config", Namespace: ns}}
+			Expect(k8sClient.Create(ctx, cfg)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, cfg) })
+			r := &SaltKeyConfigReconciler{Client: k8sClient, DefaultConnection: raasconn.Default{
+				Namespace: opNS, SecretName: "raas-connection", TenantSecrets: []string{"raas-connection-acme"}}}
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "salt-config", Namespace: ns}})
+			Expect(err).NotTo(HaveOccurred())
+			result := &saltv1alpha1.SaltKeyConfig{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "salt-config", Namespace: ns}, result)).To(Succeed())
+			cond := findReadyCondition(result)
+			Expect(cond).NotTo(BeNil())
+			Expect(string(cond.Status)).To(Equal("True"))
+			Expect(cond.Message).To(Equal("Using the platform connection raas-connection-acme, TLS verification on"))
+		})
 
 		It("should accept a SaltKeyConfig with no connection fields and set Ready=True", func() {
 			cond := reconcileWithDefault(saltv1alpha1.SaltKeyConfigSpec{})
@@ -238,6 +293,37 @@ var _ = Describe("SaltKeyConfig Controller", func() {
 				DefaultConnection: raasconn.Default{Namespace: ns, SecretName: "raas-connection"},
 			}
 			Expect(reconcileResult(r).RequeueAfter).To(Equal(secretRetryInterval))
+		})
+
+		It("should retry a missing credential file and turn Ready once the agent writes it", func() {
+			conn := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "raas-connection", Namespace: ns},
+				Data:       map[string][]byte{"url": []byte("https://raas.platform"), "masterID": []byte("master-01")},
+			}
+			Expect(k8sClient.Create(ctx, conn)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, conn) })
+			cfg := &saltv1alpha1.SaltKeyConfig{ObjectMeta: metav1.ObjectMeta{Name: "salt-config", Namespace: ns}}
+			Expect(k8sClient.Create(ctx, cfg)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, cfg) })
+			credFile := filepath.Join(GinkgoT().TempDir(), "credential.json")
+			r := &SaltKeyConfigReconciler{
+				Client: k8sClient,
+				DefaultConnection: raasconn.Default{
+					Namespace: ns, SecretName: "raas-connection", CredentialFile: credFile,
+				},
+			}
+			stored := func() string {
+				GinkgoHelper()
+				got := &saltv1alpha1.SaltKeyConfig{}
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "salt-config", Namespace: ns}, got)).To(Succeed())
+				return findReadyCondition(got).Reason
+			}
+			Expect(reconcileResult(r).RequeueAfter).To(Equal(secretRetryInterval))
+			Expect(stored()).To(Equal(ReasonCredentialMissing))
+
+			Expect(os.WriteFile(credFile, []byte(`{"username": "u", "password": "p"}`), 0o400)).To(Succeed())
+			Expect(reconcileResult(r).RequeueAfter).To(BeZero())
+			Expect(stored()).To(Equal(ReasonReady))
 		})
 
 		It("should not retry a spec error", func() {

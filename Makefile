@@ -13,6 +13,7 @@ endif
 # scaffolded by default. However, you might want to replace it to use other
 # tools. (i.e. podman)
 CONTAINER_TOOL ?= docker
+GOFIPS140 ?= off
 
 # Setting SHELL to bash allows bash commands to be executed by recipes.
 # Options are set to exit when a recipe line exits non-zero or a piped command fails.
@@ -116,8 +117,8 @@ run: manifests generate fmt vet ## Run a controller from your host.
 # (i.e. docker build --platform linux/arm64). However, you must enable docker buildKit for it.
 # More info: https://docs.docker.com/develop/develop-images/build_enhancements/
 .PHONY: docker-build
-docker-build: ## Build docker image with the manager.
-	$(CONTAINER_TOOL) build -t ${IMG} .
+docker-build: ## Build docker image with the manager. GOFIPS140=v1.0.0 builds against the CMVP-validated Go module.
+	$(CONTAINER_TOOL) build --build-arg GOFIPS140=$(GOFIPS140) -t ${IMG} .
 
 .PHONY: docker-push
 docker-push: ## Push docker image with the manager.
@@ -136,7 +137,7 @@ docker-buildx: ## Build and push docker image for the manager for cross-platform
 	sed -e '1 s/\(^FROM\)/FROM --platform=\$$\{BUILDPLATFORM\}/; t' -e ' 1,// s//FROM --platform=\$$\{BUILDPLATFORM\}/' Dockerfile > Dockerfile.cross
 	- $(CONTAINER_TOOL) buildx create --name vcf-salt-operator-builder
 	$(CONTAINER_TOOL) buildx use vcf-salt-operator-builder
-	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) --tag ${IMG} -f Dockerfile.cross .
+	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) --build-arg GOFIPS140=$(GOFIPS140) --tag ${IMG} -f Dockerfile.cross .
 	- $(CONTAINER_TOOL) buildx rm vcf-salt-operator-builder
 	rm Dockerfile.cross
 
@@ -148,7 +149,7 @@ build-installer: manifests generate kustomize ## Generate a consolidated YAML wi
 
 .PHONY: build-tar
 build-tar: ## Build image with Podman and save to /tmp/vcf-salt-op.tar for transfer to sandbox.
-	$(CONTAINER_TOOL) build -t $(IMG) .
+	$(CONTAINER_TOOL) build --build-arg GOFIPS140=$(GOFIPS140) -t $(IMG) .
 	$(CONTAINER_TOOL) save $(IMG) -o /tmp/vcf-salt-op.tar
 	@echo "Saved to /tmp/vcf-salt-op.tar  ($(shell du -sh /tmp/vcf-salt-op.tar | cut -f1))"
 
@@ -160,13 +161,13 @@ build-installer-vcf9: manifests generate kustomize ## Generate minimal install b
 
 ##@ Supervisor Service (VCF9)
 
-VERSION          ?= 0.5.2
+VERSION          ?= 0.7.0
 SERVICE_ID       ?= vcf-salt-operator.salt.vcf.io
 BUNDLE_IMG       ?= ghcr.io/stanimir-kozarev/vcf-salt-operator-bundle:$(VERSION)
 SUPSVC_SRC       := config/supervisor-service
 SUPSVC_BUNDLE    := $(SUPSVC_SRC)/bundle
 SUPSVC_PKG_DIR   := $(SUPSVC_SRC)/package
-SUPSVC_CRD_SRC   := config/crd/bases/salt.vcf.io_saltkeyconfigs.yaml
+SUPSVC_CRD_SRC   := config/crd/bases/salt.vcf.io_saltkeyconfigs.yaml config/crd/bases/salt.vcf.io_saltminions.yaml
 SUPSVC_CRD_DST   := $(SUPSVC_BUNDLE)/config/002-crd.yaml
 SUPSVC_YAML_OUT  := dist/vcf-salt-operator-supervisorservice-$(VERSION).yaml
 
@@ -262,7 +263,7 @@ supervisor-relocate: ## Relocate bundle + referenced images to DEST_REPO (e.g. D
 	@command -v imgpkg >/dev/null 2>&1 || { echo "imgpkg not found. Install Carvel imgpkg."; exit 1; }
 	@if [ -z "$(DEST_REPO)" ]; then \
 		echo "ERROR: DEST_REPO is required."; \
-		echo "  Example: make supervisor-relocate BUNDLE_IMG=ghcr.io/stanimir-kozarev/vcf-salt-operator-bundle:0.2.0 \\"; \
+		echo "  Example: make supervisor-relocate BUNDLE_IMG=ghcr.io/stanimir-kozarev/vcf-salt-operator-bundle:$(VERSION) \\"; \
 		echo "           DEST_REPO=nexus.corp/vcf/vcf-salt-operator-bundle"; \
 		exit 2; \
 	fi
@@ -286,9 +287,9 @@ supervisor-offline-import: ## On the lab side: upload a tar to DEST_REPO and pin
 	@if [ -z "$(TAR)" ] || [ -z "$(DEST_REPO)" ] || [ -z "$(SERVICE_YAML)" ]; then \
 		echo "ERROR: TAR, DEST_REPO, SERVICE_YAML are required."; \
 		echo "  Example: make supervisor-offline-import \\"; \
-		echo "           TAR=vcf-salt-operator-airgap-0.2.0.tar \\"; \
+		echo "           TAR=vcf-salt-operator-airgap-$(VERSION).tar \\"; \
 		echo "           DEST_REPO=nexus.corp/vcf/vcf-salt-operator-bundle \\"; \
-		echo "           SERVICE_YAML=vcf-salt-operator-supervisorservice-0.2.0.yaml"; \
+		echo "           SERVICE_YAML=vcf-salt-operator-supervisorservice-$(VERSION).yaml"; \
 		exit 2; \
 	fi
 	imgpkg copy --tar $(TAR) --to-repo $(DEST_REPO) --cosign-signatures --lock-output supervisor-bundle.lock.yml
@@ -422,10 +423,11 @@ VS_DIST          := dist/vcf-service
 SS_PKG_DIST      := dist/ss-package
 
 .PHONY: build-linux
-build-linux: manifests generate fmt vet ## Cross-compile the manager and scavenger for linux/amd64 into bin/linux-amd64.
+build-linux: manifests generate fmt vet ## Cross-compile the manager, scavenger and raas-setup for linux/amd64 into bin/linux-amd64. GOFIPS140=v1.0.0 for a FIPS build.
 	@mkdir -p bin/linux-amd64
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/linux-amd64/manager ./cmd/main.go
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/linux-amd64/scavenger ./cmd/scavenger/main.go
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOFIPS140=$(GOFIPS140) go build -trimpath -o bin/linux-amd64/manager ./cmd/main.go
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOFIPS140=$(GOFIPS140) go build -trimpath -o bin/linux-amd64/scavenger ./cmd/scavenger/main.go
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOFIPS140=$(GOFIPS140) go build -trimpath -o bin/linux-amd64/raas-setup ./cmd/raas-setup
 
 .PHONY: image-prebuilt
 image-prebuilt: build-linux ## Build the linux/amd64 image as IMG from the host-built binaries. No emulation.
@@ -512,6 +514,12 @@ vcf-service-release: ## Build the VCF Service bundle with the payload pinned to 
 render-check: supervisor-crd-sync vcf-service-deps ## Render all three install modes offline and assert their permission shape.
 	hack/render-check.sh
 
+PYTHON ?= python3
+
+.PHONY: runner-test
+runner-test: ## Run the key runner tests against the Salt library, no master needed. Needs python3 with salt installed.
+	$(PYTHON) -I -B salt/vcf_keys_test.py -v
+
 .PHONY: lab-build
 lab-build: ## Build everything a lab needs into dist/, through a throwaway local registry. Needs podman and LAB_REGISTRY.
 	@[ -n "$(SS_BUNDLE_DEST)" ] || { echo "set LAB_REGISTRY to the registry project the payload is imported into, such as registry.example.com/platform" >&2; exit 1; }
@@ -532,8 +540,16 @@ local-e2e-up: ## Create the local e2e rig: kind on podman, a TLS registry, kapp-
 	hack/local-e2e.sh up
 
 .PHONY: local-e2e
-local-e2e: ## Install the lab build in both modes and run a VM through real RaaS. Needs VERSION and RAAS_URL, RAAS_MASTER_ID, RAAS_USERNAME, RAAS_PASSWORD.
+local-e2e: ## Install the lab build in both modes and run a VM through real RaaS. Needs VERSION and RAAS_URL, RAAS_MASTER_ID, RAAS_USERNAME, RAAS_PASSWORD, RAAS_MASTER_PUBKEY.
 	VERSION=$(VERSION) hack/local-e2e.sh test
+
+.PHONY: local-e2e-provider
+local-e2e-provider: ## Run a VM through real RaaS with the RaaS credential from a vault agent. Needs PROVIDER (vault or cyberark) and the local-e2e variables.
+	VERSION=$(VERSION) PROVIDER=$(PROVIDER) hack/local-e2e.sh provider
+
+.PHONY: local-e2e-restricted
+local-e2e-restricted: ## Run a preseed VM through real RaaS on an account holding only job-run. Needs RAAS_MASTER_PUBKEY (file) and the local-e2e variables.
+	VERSION=$(VERSION) hack/local-e2e.sh restricted
 
 .PHONY: local-e2e-down
 local-e2e-down: ## Remove the local e2e rig.

@@ -1,0 +1,43 @@
+#@ load("@ytt:data", "data")
+#@ if data.values.rbac.restrictWrites:
+#@ operator = "system:serviceaccount:" + data.values.namespace + ":controller-manager"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: vcf-salt-operator-writes
+  labels:
+    app.kubernetes.io/name: vcf-salt-operator
+    app.kubernetes.io/component: controller
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      resources: ["secrets"]
+      operations: ["CREATE", "UPDATE"]
+    - apiGroups: ["vmoperator.vmware.com"]
+      apiVersions: ["*"]
+      resources: ["virtualmachines"]
+      operations: ["UPDATE"]
+  matchConditions:
+  - name: operator-service-account
+    expression: #@ "request.userInfo.username == '" + operator + "'"
+  validations:
+  - expression: "request.resource.resource != 'secrets' || request.name.endsWith('-salt-bootstrap')"
+    message: "the operator may write only Secrets named <vm>-salt-bootstrap"
+  - expression: "request.resource.resource != 'virtualmachines' || (has(object.spec) == has(oldObject.spec) && (!has(object.spec) || object.spec == oldObject.spec))"
+    message: "the operator may change only the metadata of a VirtualMachine"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: vcf-salt-operator-writes
+  labels:
+    app.kubernetes.io/name: vcf-salt-operator
+    app.kubernetes.io/component: controller
+spec:
+  policyName: vcf-salt-operator-writes
+  validationActions: [Deny]
+#@ end

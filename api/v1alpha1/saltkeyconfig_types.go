@@ -17,7 +17,7 @@ const (
 // SaltKeyConfigSpec defines the desired state of SaltKeyConfig.
 // Create one SaltKeyConfig per Supervisor namespace to enroll it for Salt key management.
 type SaltKeyConfigSpec struct {
-	// raasURL is the base URL of the VCF Salt RaaS API.
+	// raasURL is the base URL of the VMware Salt RaaS API.
 	// Example: "https://aria-config.corp:443"
 	// Required when credentialsSecret is set. Without credentialsSecret the operator's default
 	// connection supplies it, and a value here must equal the default's.

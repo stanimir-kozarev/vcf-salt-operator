@@ -75,6 +75,85 @@ spec:
                     type: boolean
                     description: Skip TLS verification of the RaaS endpoint. Leave false in production.
                     default: false
+                  raasCABundle:
+                    type: string
+                    description: PEM certificates of the CA that signed the RaaS certificate, for a RaaS with an internal CA. Leave empty for a publicly trusted certificate.
+                    default: ""
+                  raasMasterPublicKey:
+                    type: string
+                    description: PEM public key of the Salt master, the content of master.pub, which preseeded VMs trust. Required for a RaaS account without wheel and runner rights. raas-setup prints it.
+                    default: ""
+                  raasIntentHash:
+                    type: string
+                    enum: ["v2", "off"]
+                    description: Intent hash the operator sends with each highstate, so a pillar guard on the master can refuse a run whose pillar is behind the VM's intent. v2, the default, sends it, off sends none. A master that does not check it ignores it.
+                    default: v2
+                  raasKeyProof:
+                    type: string
+                    enum: ["on", "off"]
+                    description: "Key possession proof for preseeded VMs: the minion must sign a challenge with the operator's key through the vcf_keys execution module, which the master serves from base. on, the default, or off where the master cannot serve that module."
+                    default: "on"
+                  tenantConnections:
+                    type: array
+                    description: Connections for tenants with their own Salt master. Each serves the namespaces it lists instead of the default connection. A namespace may be listed in one tenant only. Leave username and password empty when the credential provider fetches them, and give the tenant's vault paths instead.
+                    default: []
+                    items:
+                      type: object
+                      required: [name, url, masterID, namespaces]
+                      properties:
+                        name:
+                          type: string
+                          description: Short name of the tenant, a DNS label.
+                        url:
+                          type: string
+                          description: Base URL of the VMware Salt RaaS API.
+                        masterID:
+                          type: string
+                          description: ID of the tenant's Salt master as registered in VMware Salt.
+                        username:
+                          type: string
+                          default: ""
+                        password:
+                          type: string
+                          format: password
+                          default: ""
+                        insecureSkipVerify:
+                          type: boolean
+                          default: false
+                        caBundle:
+                          type: string
+                          default: ""
+                        masterPublicKey:
+                          type: string
+                          description: PEM public key of the tenant's Salt master, cluster.pub for a Master Cluster.
+                          default: ""
+                        intentHash:
+                          type: string
+                          enum: ["v2", "off"]
+                          description: Intent hash sent to this tenant's master with each highstate. v2, the default, sends it, off sends none.
+                          default: v2
+                        keyProof:
+                          type: string
+                          enum: ["on", "off"]
+                          description: Key possession proof for this tenant's preseeded VMs, on or off.
+                          default: "on"
+                        namespaces:
+                          type: array
+                          description: Namespaces this connection serves.
+                          items:
+                            type: string
+                        vaultSecretPath:
+                          type: string
+                          description: With the Vault credential provider, the KV path of the tenant's username and password.
+                          default: ""
+                        cyberarkUsernamePath:
+                          type: string
+                          description: With the CyberArk credential provider, the variable path of the tenant's username.
+                          default: ""
+                        cyberarkPasswordPath:
+                          type: string
+                          description: With the CyberArk credential provider, the variable path of the tenant's password.
+                          default: ""
                   enrolNamespaces:
                     type: array
                     description: Namespaces the operator enrols itself with the default connection.
@@ -91,13 +170,22 @@ spec:
                     default: ""
                   enrolKeyAcceptance:
                     type: string
-                    description: How enrolled namespaces accept minion keys. preseed generates each VM's key before it boots and lets the operator create, update and patch Secrets, never read them.
+                    description: How enrolled namespaces accept minion keys. discovery is for break-glass only and needs a RaaS account that may accept keys. preseed generates each VM's key before it boots and lets the operator create, update and patch Secrets, which a patch response also reads unless restrictWrites is set.
                     enum: [discovery, preseed]
-                    default: discovery
+                    default: preseed
                   preseedKeys:
                     type: boolean
-                    description: Let the operator create, update and patch Secrets, never read them, for team SaltKeyConfigs that set keyAcceptance preseed. Not needed when enrolKeyAcceptance is preseed.
+                    description: Let the operator create, update and patch Secrets for team SaltKeyConfigs that set keyAcceptance preseed. Not needed when enrolKeyAcceptance is preseed. A patch response also reads the Secret unless restrictWrites is set.
                     default: false
+                  restrictWrites:
+                    type: boolean
+                    description: Install an admission policy that lets the operator write only Secrets named <vm>-salt-bootstrap and change only the metadata of a VirtualMachine, so its Secret write grant reads no other Secret. Needs Kubernetes 1.30 or later. Set false only where the Supervisor refuses the policy.
+                    default: true
+                  minionKeyBits:
+                    type: integer
+                    description: RSA key size of the minion key pairs generated under preseed. BSI TR-02102-1 asks for at least 3000 bits, NIST SP 800-57 allows 2048 until 2030. A running VM keeps its key.
+                    enum: [2048, 3072, 4096]
+                    default: 3072
                   scavengerExcludeMinions:
                     type: string
                     description: Comma-separated glob patterns of minion IDs the stale key scavenger never reports or deletes, such as the master's own minion.

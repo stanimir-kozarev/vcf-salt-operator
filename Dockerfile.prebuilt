@@ -2,5 +2,6 @@ FROM gcr.io/distroless/static:nonroot
 WORKDIR /
 COPY manager /manager
 COPY scavenger /scavenger
+COPY raas-setup /raas-setup
 USER 65532:65532
 ENTRYPOINT ["/manager"]

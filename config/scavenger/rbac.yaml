@@ -19,9 +19,9 @@ rules:
   verbs:
   - get
 - apiGroups:
-  - vmoperator.vmware.com
+  - salt.vcf.io
   resources:
-  - virtualmachines
+  - saltminions
   verbs:
   - get
   - list

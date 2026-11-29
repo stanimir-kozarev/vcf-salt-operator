@@ -41,15 +41,18 @@ rules:
 - apiGroups: ["salt.vcf.io"]
   resources: ["saltkeyconfigs/status"]
   verbs: ["get", "patch", "update"]
+- apiGroups: ["salt.vcf.io"]
+  resources: ["saltminions"]
+  verbs: ["create", "delete", "get", "list", "watch"]
+- apiGroups: ["salt.vcf.io"]
+  resources: ["saltminions/status"]
+  verbs: ["get", "patch"]
 - apiGroups: ["vmoperator.vmware.com"]
   resources: ["virtualmachines"]
   verbs: ["get", "list", "patch", "watch"]
 - apiGroups: ["vmoperator.vmware.com"]
   resources: ["virtualmachines/status"]
   verbs: ["get"]
-- apiGroups: ["coordination.k8s.io"]
-  resources: ["leases"]
-  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 #@ if enrolled:
 - apiGroups: [""]
   resources: ["namespaces"]
@@ -97,8 +100,8 @@ rules:
   resources: ["secrets"]
   verbs: ["get"]
 #@ end
-- apiGroups: ["vmoperator.vmware.com"]
-  resources: ["virtualmachines"]
+- apiGroups: ["salt.vcf.io"]
+  resources: ["saltminions"]
   verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -129,6 +132,9 @@ rules:
   resources: ["secrets"]
   resourceNames:
   - #@ data.values.raas.connectionSecret
+  #@ for t in data.values.raas.tenantConnections:
+  - #@ "{}-{}".format(data.values.raas.connectionSecret, t.name)
+  #@ end
   verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -148,4 +154,32 @@ subjects:
   namespace: #@ data.values.namespace
 - kind: ServiceAccount
   name: vcf-salt-scavenger
+  namespace: #@ data.values.namespace
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vcf-salt-operator-leader-election
+  namespace: #@ data.values.namespace
+  labels:
+    app.kubernetes.io/name: vcf-salt-operator
+rules:
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vcf-salt-operator-leader-election
+  namespace: #@ data.values.namespace
+  labels:
+    app.kubernetes.io/name: vcf-salt-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vcf-salt-operator-leader-election
+subjects:
+- kind: ServiceAccount
+  name: controller-manager
   namespace: #@ data.values.namespace

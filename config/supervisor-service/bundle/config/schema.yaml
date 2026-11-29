@@ -6,7 +6,8 @@ namespace: vcf-salt-operator-system
 #@schema/desc "Operator container image settings."
 image:
   repository: ghcr.io/stanimir-kozarev/vcf-salt-operator
-  tag: "0.2.0"
+  #@schema/desc "Set by the build to the tag of the image it bundles. Leave it unset at install."
+  tag: ""
   #@schema/validation one_of=["Always", "IfNotPresent", "Never"]
   pullPolicy: IfNotPresent
 
@@ -24,22 +25,107 @@ imagePullSecret:
   #@schema/desc "Base64-encoded contents of a .dockerconfigjson file. Empty = no imagePullSecret."
   dockerconfigjson: ""
 
-#@schema/desc "VCF Salt (RaaS) client defaults."
+#@schema/desc "VMware Salt (RaaS) client defaults."
 raas:
-  #@schema/desc "Deprecated and ignored. Use raas.connection.insecureSkipVerify, or spec.skipTLSVerify on a SaltKeyConfig with its own credentials Secret. Kept so existing install values still validate."
-  defaultInsecureSkipVerify: false
   #@schema/desc "Name of the Secret in the operator's namespace holding the default RaaS connection."
   connectionSecret: raas-connection
   #@schema/desc "The default RaaS connection. With username set, the bundle creates the connection Secret from these values, the supported route on a Supervisor."
   connection:
-    #@schema/desc "Base URL of the VCF Salt RaaS API."
+    #@schema/desc "Base URL of the VMware Salt RaaS API."
     url: ""
-    #@schema/desc "Salt master ID as registered in VCF Salt."
+    #@schema/desc "Salt master ID as registered in VMware Salt."
     masterID: ""
     username: ""
     password: ""
     #@schema/desc "Skip TLS verification for the default connection. SaltKeyConfigs using it can only skip verification if this is true."
     insecureSkipVerify: false
+    #@schema/desc "PEM certificates of the CA that signed the RaaS certificate, for a RaaS with an internal CA. When set, only these CAs are trusted for the default connection. Cannot be combined with insecureSkipVerify."
+    caBundle: ""
+    #@schema/desc "PEM public key of the Salt master, the content of master.pub. The operator writes it into each preseeded VM as minion_master.pub, so the minion trusts only this master. Required when the operator's RaaS account holds no wheel and runner rights, since such an account cannot read the key from the master. raas-setup prints it."
+    masterPublicKey: ""
+    #@schema/desc "Intent hash the operator sends with each highstate, so a pillar guard on the master can refuse a run whose pillar is behind the VM's intent. v2, the default, sends it, off sends none. A master that does not check it ignores it."
+    intentHash: v2
+    #@schema/desc "Key possession proof for preseeded VMs: the minion must sign a challenge with the operator's key through the vcf_keys execution module, which the master serves from base. on, the default, or off where the master cannot serve that module."
+    keyProof: "on"
+  #@schema/desc "Platform connections for tenants, each serving the namespaces it lists instead of the default connection, so each tenant's namespaces reach that tenant's Salt master. The operator gets each one by name from a Secret raas-connection-<name>. A namespace may be listed in one tenant only. The username and password are always taken from here, with raas.credentialProvider set, the agent fetches each tenant's username and password from the tenant's own vault path instead."
+  tenantConnections:
+  - #@schema/desc "Short name of the tenant, a DNS label. The Secret is raas-connection-<name>."
+    name: ""
+    #@schema/desc "Base URL of the VMware Salt RaaS API."
+    url: ""
+    #@schema/desc "ID of the tenant's Salt master, or of one master of its cluster, as registered in RaaS."
+    masterID: ""
+    #@schema/desc "The tenant's RaaS account. Empty when raas.credentialProvider fetches it."
+    username: ""
+    password: ""
+    #@schema/desc "With the Vault provider, the KV path of the tenant's username and password, read with the provider's usernameKey and passwordKey, for example kv/data/vcf/raas-acme."
+    vaultSecretPath: ""
+    #@schema/desc "With the CyberArk provider, the variable path of the tenant's username."
+    cyberarkUsernamePath: ""
+    #@schema/desc "With the CyberArk provider, the variable path of the tenant's password."
+    cyberarkPasswordPath: ""
+    insecureSkipVerify: false
+    #@schema/desc "PEM certificates of the CA that signed the RaaS certificate. Cannot be combined with insecureSkipVerify."
+    caBundle: ""
+    #@schema/desc "PEM public key of the tenant's Salt master, cluster.pub for a Master Cluster."
+    masterPublicKey: ""
+    #@schema/desc "Intent hash sent to this tenant's master with each highstate. v2, the default, sends it, off sends none."
+    intentHash: v2
+    #@schema/desc "Key possession proof for this tenant's preseeded VMs, on or off."
+    keyProof: "on"
+    #@schema/desc "Namespaces this connection serves."
+    namespaces:
+    - ""
+  #@schema/desc "Where the default connection's username and password come from. none takes them from raas.connection. cyberark or vault runs that vendor's agent beside the operator, which writes them to a memory volume, so the password is in neither the install values nor a Secret. raas.connection.url and masterID stay required and raas.connection.username and password must stay empty."
+  credentialProvider:
+    #@schema/validation one_of=["none", "cyberark", "vault"]
+    type: none
+    #@schema/desc "The agent image in your registry, referenced by digest, repository@sha256:... For cyberark the Secrets Provider for Kubernetes 1.4.0 or later, for vault the Vault image your Vault team approves."
+    image: ""
+    #@schema/desc "How often the agent checks the vault for a new value, a duration such as 5m."
+    refreshInterval: 5m
+    #@schema/desc "Audience of the 10 minute service account token the agent presents to the vault. The vault's JWT authenticator or role must expect it."
+    tokenAudience: vcf-salt-operator
+    #@schema/desc "CyberArk Secrets Manager, Self-Hosted or SaaS, through the JWT authenticator."
+    cyberark:
+      #@schema/desc "Secrets Manager URL, for example https://conjur.example.com."
+      applianceURL: ""
+      #@schema/desc "Secrets Manager account."
+      account: ""
+      #@schema/desc "Service ID of the JWT authenticator, the part after authn-jwt/."
+      authnJWTServiceID: ""
+      #@schema/desc "PEM certificate of the Secrets Manager endpoint or its CA. Empty uses the image's trust store."
+      sslCertificate: ""
+      #@schema/desc "Variable path holding the RaaS username."
+      usernamePath: ""
+      #@schema/desc "Variable path holding the RaaS password."
+      passwordPath: ""
+    #@schema/desc "HashiCorp Vault Enterprise, through Vault Agent."
+    vault:
+      #@schema/desc "Vault address, for example https://vault.example.com:8200."
+      address: ""
+      #@schema/desc "Vault Enterprise namespace of the auth mount and the secret. Empty is the root namespace."
+      namespace: ""
+      #@schema/desc "jwt validates the token with the Supervisor's signing keys, kubernetes asks the Supervisor's TokenReview API."
+      #@schema/validation one_of=["jwt", "kubernetes"]
+      authMethod: jwt
+      #@schema/desc "Mount path of the auth method. Empty is auth/ followed by authMethod."
+      authPath: ""
+      #@schema/desc "Vault role the agent logs in with."
+      role: ""
+      #@schema/desc "PEM certificate of the Vault CA. Empty uses the image's trust store."
+      caCert: ""
+      #@schema/desc "Host name to check the Vault server certificate against, when it does not name the address in address, for example a load balancer IP. Empty checks the host in address."
+      tlsServerName: ""
+      #@schema/desc "KV secrets engine version of secretPath."
+      #@schema/validation one_of=[1, 2]
+      kvVersion: 2
+      #@schema/desc "API path of the secret, with data/ for KV version 2, for example kv/data/vcf/raas."
+      secretPath: ""
+      #@schema/desc "Key in the secret holding the RaaS username."
+      usernameKey: username
+      #@schema/desc "Key in the secret holding the RaaS password."
+      passwordKey: password
 
 #@schema/desc "Namespaces the operator enrols itself, each with a SaltKeyConfig named salt-config that uses the default connection. Off unless one of namespaces, all or namespaceSelector is set. A namespace that already has a SaltKeyConfig is never enrolled, and a team config added later replaces the operator's. Turning enrolment off removes the configs it created."
 enrolment:
@@ -52,9 +138,13 @@ enrolment:
   namespaceSelector: ""
   #@schema/desc "Comma-separated namespace name prefixes never enrolled. Empty keeps the operator's default, which excludes the Supervisor's system namespaces."
   excludePrefixes: ""
-  #@schema/desc "keyAcceptance of the SaltKeyConfigs the operator enrols, discovery or preseed. Preseed also grants the operator create, update and patch of Secrets, never read."
+  #@schema/desc "keyAcceptance of the SaltKeyConfigs the operator enrols, preseed or discovery. Discovery is for break-glass only and needs a RaaS account that may accept keys. Preseed also grants the operator cluster-wide create, update and patch of Secrets. A patch returns the whole Secret, so this is read access too unless rbac.restrictWrites is set."
   #@schema/validation one_of=["discovery", "preseed"]
-  keyAcceptance: discovery
+  keyAcceptance: preseed
+
+#@schema/desc "RSA key size of the minion key pairs the operator generates under preseed, 2048, 3072 or 4096. BSI TR-02102-1 asks for at least 3000 bits, NIST SP 800-57 allows 2048 until 2030. Applies to keys generated after the change, a running VM keeps its key."
+#@schema/validation one_of=[2048, 3072, 4096]
+minionKeyBits: 3072
 
 #@schema/desc "Stale key scavenger."
 scavenger:
@@ -65,5 +155,7 @@ scavenger:
 rbac:
   #@schema/desc "Grant cluster-wide read of Secrets, for SaltKeyConfigs that name a credentials Secret in their own namespace. Set false when every SaltKeyConfig uses the default connection, which a VCF Service install requires."
   tenantCredentialSecrets: true
-  #@schema/desc "Grant cluster-wide create, update and patch of Secrets, never read, for team SaltKeyConfigs with keyAcceptance preseed. Not needed when enrolment.keyAcceptance is preseed, which grants the same. The operator writes each VM's key pair to the Secret <vm>-salt-bootstrap."
+  #@schema/desc "Grant cluster-wide create, update and patch of Secrets for team SaltKeyConfigs with keyAcceptance preseed. Not needed when enrolment.keyAcceptance is preseed, which grants the same. The operator writes each VM's key pair to the Secret <vm>-salt-bootstrap. A patch returns the whole Secret, so this is read access too unless rbac.restrictWrites is set."
   preseedKeys: false
+  #@schema/desc "Install a ValidatingAdmissionPolicy that lets the operator write only Secrets named <vm>-salt-bootstrap and change only the metadata of a VirtualMachine. A refused patch returns nothing, so the Secret write grant no longer reads other Secrets. Needs Kubernetes 1.30 or later and the right to install admission policies. Set false only where the Supervisor refuses the policy."
+  restrictWrites: true

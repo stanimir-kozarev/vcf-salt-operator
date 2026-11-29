@@ -6,9 +6,11 @@ package main
 
 import (
 	"context"
+	"crypto/fips140"
 	"crypto/tls"
 	"flag"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/utils/ptr"
 
 	"github.com/go-logr/logr"
 
@@ -24,6 +27,7 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -43,6 +47,15 @@ var (
 	setupLog = ctrl.Log.WithName("setup")
 )
 
+const (
+	enrolmentReleaseDelay = 2 * time.Minute
+	leaseDuration         = 137 * time.Second
+	renewDeadline         = 107 * time.Second
+	retryPeriod           = 26 * time.Second
+	cacheSyncTimeout      = 5 * time.Minute
+	watchAccessTimeout    = time.Minute
+)
+
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 
@@ -59,7 +72,7 @@ func main() {
 	var probeAddr string
 	var secureMetrics bool
 	var enableHTTP2 bool
-	var maxConcurrentReconciles int
+	var maxConcurrentReconciles, minionKeyBits int
 	var defaultConnection raasconn.Default
 	var enrolNamespaces, enrolSelector, enrolExclude, enrolKeyAcceptance string
 	var enrolAll bool
@@ -89,8 +102,15 @@ func main() {
 	flag.StringVar(&defaultConnection.SecretName, raasconn.DefaultConnectionFlag, "",
 		"Secret in the operator's namespace holding the default RaaS connection (url, masterID, username, "+
 			"password, optional skipTLSVerify). Used by every SaltKeyConfig without spec.credentialsSecret.")
+	flag.StringVar(&defaultConnection.CredentialFile, raasconn.CredentialFileFlag, "",
+		"JSON file with the username and password of the default RaaS connection, kept current by a vault agent. "+
+			"When set, the connection Secret holds only url, masterID and the optional skipTLSVerify.")
 	flag.StringVar(&defaultConnection.Namespace, "default-connection-namespace", os.Getenv("POD_NAMESPACE"),
 		"Namespace of the default connection Secret. Defaults to the POD_NAMESPACE environment variable.")
+	flag.Func(raasconn.TenantSecretsFlag,
+		"Comma-separated Secrets in the operator's namespace, each a platform connection with the keys of the "+
+			"default connection plus namespaces, the namespaces it serves instead of the default.",
+		func(v string) error { defaultConnection.TenantSecrets = raasconn.ParseList(v); return nil })
 	flag.StringVar(&enrolNamespaces, "enrol-namespaces", "",
 		"Comma-separated namespaces the operator enrols itself, with a SaltKeyConfig using the default connection.")
 	flag.StringVar(&enrolSelector, "enrol-namespace-selector", "",
@@ -99,12 +119,19 @@ func main() {
 		"Enrol every namespace not excluded by --enrol-exclude-prefixes.")
 	flag.StringVar(&enrolExclude, "enrol-exclude-prefixes", strings.Join(controller.DefaultEnrolmentExcludePrefixes, ","),
 		"Comma-separated namespace name prefixes never enrolled automatically.")
-	flag.StringVar(&enrolKeyAcceptance, "enrol-key-acceptance", saltv1alpha1.KeyAcceptanceDiscovery,
+	flag.StringVar(&enrolKeyAcceptance, "enrol-key-acceptance", saltv1alpha1.KeyAcceptancePreseed,
 		"keyAcceptance of the SaltKeyConfigs the operator enrols, discovery or preseed.")
+	flag.IntVar(&minionKeyBits, "minion-key-bits", salt.DefaultMinionKeyBits,
+		"RSA key size of the minion key pairs the operator generates under preseed, 2048, 3072 or 4096.")
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+	if !slices.Contains(salt.MinionKeySizes, minionKeyBits) {
+		setupLog.Error(nil, "Invalid --minion-key-bits, want 2048, 3072 or 4096", "value", minionKeyBits)
+		os.Exit(1)
+	}
+	setupLog.Info("Cryptography", "fips140", fips140.Enabled(), "minionKeyBits", minionKeyBits)
 
 	disableHTTP2 := func(c *tls.Config) {
 		setupLog.Info("Disabling HTTP/2")
@@ -157,12 +184,18 @@ func main() {
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "21b3ab69.vcf.io",
+		Controller: config.Controller{
+			CacheSyncTimeout: cacheSyncTimeout,
+		},
 		Client: client.Options{
 			Cache: &client.CacheOptions{
 				DisableFor: []client.Object{&corev1.Secret{}},
 			},
 		},
 		LeaderElectionReleaseOnCancel: true,
+		LeaseDuration:                 ptr.To(leaseDuration),
+		RenewDeadline:                 ptr.To(renewDeadline),
+		RetryPeriod:                   ptr.To(retryPeriod),
 	})
 	if err != nil {
 		setupLog.Error(err, "Failed to start manager")
@@ -179,13 +212,17 @@ func main() {
 
 	if err := (&controller.VirtualMachineReconciler{
 		Client: mgr.GetClient(),
-		SaltClientFactory: func(raasURL, username, password, masterID string, skipTLS bool, log logr.Logger) salt.Client {
-			return salt.NewRaaSClient(raasURL, username, password, masterID, skipTLS, log)
+		SaltClientFactory: func(
+			raasURL, username, password, masterID string, skipTLS bool, caBundle string, log logr.Logger,
+		) salt.Client {
+			return salt.NewRaaSClient(raasURL, username, password, masterID, skipTLS, caBundle, log)
 		},
-		//nolint:staticcheck // TODO: migrate to events.EventRecorder
+		//nolint:staticcheck
 		Recorder:                mgr.GetEventRecorderFor("virtualmachine-controller"),
 		MaxConcurrentReconciles: maxConcurrentReconciles,
+		MinionKeyBits:           minionKeyBits,
 		DefaultConnection:       defaultConnection,
+		APIReader:               mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "VirtualMachine")
 		os.Exit(1)
@@ -222,6 +259,23 @@ func main() {
 			os.Exit(1)
 		}
 	} else if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		select {
+		case <-time.After(enrolmentReleaseDelay):
+		case <-ctx.Done():
+			return nil
+		}
+		missing, err := controller.DefaultConnectionMissing(ctx, mgr.GetAPIReader(), defaultConnection)
+		if err != nil {
+			setupLog.Error(err, "Could not read the default RaaS connection Secret, "+
+				"keeping the SaltKeyConfigs automatic enrolment created")
+			return nil
+		}
+		if missing {
+			setupLog.Info("Automatic enrolment is off and the default RaaS connection Secret is missing, "+
+				"so the service runs without its values, keeping the SaltKeyConfigs automatic enrolment created",
+				"secret", defaultConnection.SecretName)
+			return nil
+		}
 		n, err := controller.ReleaseEnrolled(ctx, mgr.GetClient())
 		if err != nil {
 			setupLog.Error(err, "Could not remove the SaltKeyConfigs automatic enrolment created", "removed", n)
@@ -248,8 +302,16 @@ func main() {
 	}
 
 	logDefaultConnection(mgr.GetAPIReader(), defaultConnection)
+	ctx := ctrl.SetupSignalHandler()
+	accessCtx, cancelAccess := context.WithTimeout(ctrl.LoggerInto(ctx, setupLog), watchAccessTimeout)
+	err = controller.CheckWatchAccess(accessCtx, mgr.GetClient(), enrolment.Enabled())
+	cancelAccess()
+	if err != nil {
+		setupLog.Error(err, "Missing access")
+		os.Exit(1)
+	}
 	setupLog.Info("Starting manager")
-	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+	if err := mgr.Start(ctx); err != nil {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
@@ -269,7 +331,8 @@ func logDefaultConnection(r client.Reader, def raasconn.Default) {
 		return
 	}
 	setupLog.Info("Default RaaS connection", "namespace", def.Namespace, "secret", def.SecretName,
-		"url", conn.URL, "masterID", conn.MasterID, "skipTLSVerify", conn.SkipTLSVerify)
+		"url", conn.URL, "masterID", conn.MasterID, "skipTLSVerify", conn.SkipTLSVerify,
+		"caBundle", conn.CABundle != "", "credentialFile", def.CredentialFile)
 }
 
 func splitList(v string) []string {

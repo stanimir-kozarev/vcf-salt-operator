@@ -6,9 +6,17 @@ package controller
 
 import (
 	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -39,13 +47,51 @@ type mockSaltClient struct {
 	DeletedKeys  []string
 	DeleteErr    error
 	Pings        int
+	Refreshes    int
+	Unanswered   bool
 	PingFails    bool
 	PillarFails  bool
 	DispatchErr  error
 	MasterSeen   []string
 	KeyStateList []string
-	GenForce     []bool
-	GenNoPair    bool
+	KeyStateErr  error
+	MinionIPList []string
+	MinionIPErr  error
+	Preaccepted  []string
+	PreacceptErr error
+	PubDeleted   []string
+	ProofKey     *rsa.PrivateKey
+	ProofMissing bool
+	ProofSilent  bool
+	Syncs        int
+	Challenges   []string
+	IntentHashes []string
+	FailedState  string
+}
+
+func (m *mockSaltClient) DispatchSyncModules(_ context.Context, _ string) (string, error) {
+	m.Syncs++
+	return "jid-sync", nil
+}
+
+func (m *mockSaltClient) DispatchKeyProof(_ context.Context, _, challenge string) (string, error) {
+	m.Challenges = append(m.Challenges, challenge)
+	return fmt.Sprintf("jid-prove-%d", len(m.Challenges)-1), nil
+}
+
+func (m *mockSaltClient) proofReturn(minionID, jid string) *salt.JIDResult {
+	res := &salt.JIDResult{MinionID: minionID, JID: jid, Fun: salt.KeyProofFun}
+	i, err := strconv.Atoi(strings.TrimPrefix(jid, "jid-prove-"))
+	if m.ProofMissing || m.ProofKey == nil || err != nil {
+		res.Return = []byte(`"'vcf_keys.prove' is not available."`)
+		return res
+	}
+	digest := sha256.Sum224(salt.KeyProofMessage(minionID, m.Challenges[i]))
+	sig, _ := rsa.SignPKCS1v15(rand.Reader, m.ProofKey, crypto.SHA224, digest[:])
+	res.Return, _ = json.Marshal(map[string]string{
+		"id": minionID, "alg": "PKCS1v15-SHA224", "sig": base64.StdEncoding.EncodeToString(sig)})
+	res.Success = true
+	return res
 }
 
 func (m *mockSaltClient) Login(_ context.Context) error { return m.LoginErr }
@@ -58,19 +104,29 @@ func (m *mockSaltClient) ListAcceptedKeys(_ context.Context) ([]string, error) {
 	return nil, nil
 }
 
-func (m *mockSaltClient) AcceptKey(_ context.Context, id string) error {
+func (m *mockSaltClient) AcceptKey(_ context.Context, id string) (string, error) {
 	m.AcceptedKeys = append(m.AcceptedKeys, id)
-	return m.AcceptErr
+	return "jid-accept", m.AcceptErr
 }
 
-func (m *mockSaltClient) DeleteKey(_ context.Context, id string) error {
+func (m *mockSaltClient) DeleteKey(_ context.Context, id string) (string, error) {
 	m.DeletedKeys = append(m.DeletedKeys, id)
-	return m.DeleteErr
+	return "jid-delete", m.DeleteErr
 }
 
-func (m *mockSaltClient) TestPing(_ context.Context, _ string) (bool, error) {
+func (m *mockSaltClient) TestPing(_ context.Context, _ string) (string, bool, error) {
 	m.Pings++
-	return !m.PingFails, nil
+	return "jid-ping", !m.PingFails, nil
+}
+
+func (m *mockSaltClient) DispatchPing(_ context.Context, _ string) (string, error) {
+	m.Pings++
+	return "jid-ping", nil
+}
+
+func (m *mockSaltClient) DispatchRefreshPillar(_ context.Context, _ string) (string, error) {
+	m.Refreshes++
+	return "jid-pillar", nil
 }
 
 func (m *mockSaltClient) MasterLastSeen(_ context.Context) (string, error) {
@@ -84,27 +140,33 @@ func (m *mockSaltClient) MasterLastSeen(_ context.Context) (string, error) {
 	return seen, nil
 }
 
+func (m *mockSaltClient) MinionIPs(_ context.Context, _ string) ([]string, error) {
+	return m.MinionIPList, m.MinionIPErr
+}
+
 func (m *mockSaltClient) KeyStates(_ context.Context, _ string) ([]string, error) {
-	return m.KeyStateList, nil
+	return m.KeyStateList, m.KeyStateErr
 }
 
-func (m *mockSaltClient) GenAcceptKey(_ context.Context, id string, force bool) (*salt.KeyPair, error) {
-	m.GenForce = append(m.GenForce, force)
-	if m.GenNoPair {
-		return nil, nil
+func (m *mockSaltClient) PreacceptKey(_ context.Context, id, pub string) (string, error) {
+	if m.PreacceptErr != nil {
+		return "", m.PreacceptErr
 	}
-	return &salt.KeyPair{Pub: "pub-" + id, Priv: "priv-" + id}, nil
+	m.Preaccepted = append(m.Preaccepted, id+" "+pub)
+	return "jid-preaccept", nil
 }
 
-func (m *mockSaltClient) MasterPublicKey(_ context.Context) (string, error) {
-	return "master-pub", nil
+func (m *mockSaltClient) DeleteKeyWithPub(_ context.Context, id, pub string) (string, error) {
+	m.PubDeleted = append(m.PubDeleted, id+" "+pub)
+	return "jid-delete-pub", m.DeleteErr
 }
 
-func (m *mockSaltClient) RefreshPillar(_ context.Context, _ string) (bool, error) {
-	return !m.PillarFails, nil
+func (m *mockSaltClient) RefreshPillar(_ context.Context, _ string) (string, bool, error) {
+	return "jid-pillar", !m.PillarFails, nil
 }
 
-func (m *mockSaltClient) DispatchHighstate(_ context.Context, _ string) (string, error) {
+func (m *mockSaltClient) DispatchHighstate(_ context.Context, _, intentHash string) (string, error) {
+	m.IntentHashes = append(m.IntentHashes, intentHash)
 	if m.DispatchErr != nil {
 		return "", m.DispatchErr
 	}
@@ -112,6 +174,27 @@ func (m *mockSaltClient) DispatchHighstate(_ context.Context, _ string) (string,
 }
 
 func (m *mockSaltClient) PollJID(_ context.Context, minionID, jid string) (*salt.JIDResult, bool, error) {
+	if m.Unanswered && (jid == "jid-ping" || jid == "jid-pillar") {
+		return nil, false, nil
+	}
+	if m.ProofSilent && strings.HasPrefix(jid, "jid-prove-") {
+		return nil, false, nil
+	}
+	if strings.HasPrefix(jid, "jid-prove-") {
+		return m.proofReturn(minionID, jid), true, nil
+	}
+	switch jid {
+	case "jid-sync":
+		return &salt.JIDResult{MinionID: minionID, JID: jid, Fun: salt.SyncModulesFun, Return: []byte(`[]`), Success: true}, true, nil
+	case "jid-ping":
+		return &salt.JIDResult{MinionID: minionID, JID: jid, Fun: "test.ping", Return: boolJSON(!m.PingFails), Success: true}, true, nil
+	case "jid-pillar":
+		return &salt.JIDResult{MinionID: minionID, JID: jid, Fun: "saltutil.refresh_pillar", Return: boolJSON(!m.PillarFails), Success: true}, true, nil
+	}
+	if m.FailedState != "" {
+		ret, _ := json.Marshal(map[string]any{m.FailedState: map[string]any{"result": false}})
+		return &salt.JIDResult{MinionID: minionID, JID: jid, Fun: "state.highstate", Return: ret, Retcode: 2}, true, nil
+	}
 	return &salt.JIDResult{
 		MinionID: minionID,
 		JID:      jid,
@@ -122,10 +205,30 @@ func (m *mockSaltClient) PollJID(_ context.Context, minionID, jid string) (*salt
 	}, true, nil
 }
 
+func reconcileStep(ctx context.Context, r *VirtualMachineReconciler, req reconcile.Request) (reconcile.Result, error) {
+	result, err := r.Reconcile(ctx, req)
+	if err != nil {
+		return result, err
+	}
+	vm := &unstructured.Unstructured{}
+	vm.SetGroupVersionKind(virtualMachineGVK)
+	if k8sClient.Get(ctx, req.NamespacedName, vm) == nil && vm.GetAnnotations()[AnnotationPendingStep] != "" {
+		return r.Reconcile(ctx, req)
+	}
+	return result, nil
+}
+
+func boolJSON(b bool) []byte {
+	if b {
+		return []byte(`true`)
+	}
+	return []byte(`false`)
+}
+
 func newTestReconciler(mock *mockSaltClient) *VirtualMachineReconciler {
 	return &VirtualMachineReconciler{
-		Client: k8sClient,
-		SaltClientFactory: func(_, _, _, _ string, _ bool, _ logr.Logger) salt.Client {
+		Client: apiClient,
+		SaltClientFactory: func(_, _, _, _ string, _ bool, _ string, _ logr.Logger) salt.Client {
 			return mock
 		},
 		Recorder: record.NewFakeRecorder(32),
@@ -192,10 +295,14 @@ func setVMStatusV1Alpha4(ctx context.Context, vm *unstructured.Unstructured, pow
 }
 
 func createdCondition() map[string]any {
+	return createdConditionAt(time.Now())
+}
+
+func createdConditionAt(at time.Time) map[string]any {
 	return map[string]any{
 		"type":               vmConditionCreated,
 		"status":             "True",
-		"lastTransitionTime": time.Now().UTC().Format(time.RFC3339),
+		"lastTransitionTime": at.UTC().Format(time.RFC3339),
 	}
 }
 
@@ -207,8 +314,9 @@ func makeSaltKeyConfig(ctx context.Context, namespace string) {
 			Namespace: namespace,
 		},
 		Data: map[string][]byte{
-			"username": []byte("admin"),
-			"password": []byte("secret"),
+			"username":        []byte("admin"),
+			"password":        []byte("secret"),
+			"masterPublicKey": []byte(sharedMasterPub()),
 		},
 	}
 	Expect(k8sClient.Create(ctx, secret)).To(Succeed())
@@ -262,7 +370,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(mock.AcceptedKeys).To(BeEmpty())
 		})
@@ -272,7 +380,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(mock.AcceptedKeys).To(BeEmpty())
 		})
@@ -284,7 +392,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(mock.AcceptedKeys).To(BeEmpty())
 		})
@@ -305,7 +413,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 			cfg.Spec.VMSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"salt": "yes"}}
 			Expect(k8sClient.Patch(ctx, cfg, patch)).To(Succeed())
 			req.Namespace = saltCfgNS
-			mock.PendingKeys = []string{vmName}
+			mock.PendingKeys = []string{saltCfgNS + "." + vmName}
 		})
 
 		runningVM := func(labels map[string]string) *unstructured.Unstructured {
@@ -321,7 +429,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 			vm := runningVM(map[string]string{"salt": "no"})
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(mock.AcceptedKeys).To(BeEmpty())
 			updated := &unstructured.Unstructured{}
@@ -343,9 +451,9 @@ var _ = Describe("VirtualMachine Controller", func() {
 				_ = k8sClient.Delete(ctx, vm)
 			})
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(mock.AcceptedKeys).To(ContainElement(vmName))
+			Expect(mock.AcceptedKeys).To(ContainElement(saltCfgNS + "." + vmName))
 		})
 
 		It("should still delete the key of a VM that left the selector before it was deleted", func() {
@@ -359,7 +467,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 			Expect(k8sClient.Delete(ctx, vm)).To(Succeed())
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(mock.DeletedKeys).To(ContainElement(vmName))
 
@@ -392,7 +500,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 
 			setVMStatus(ctx, vm, "PoweredOff", "")
 
-			result, err := reconciler.Reconcile(ctx, req)
+			result, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result.RequeueAfter).To(BeNumerically(">", 0))
 			Expect(mock.AcceptedKeys).To(BeEmpty())
@@ -405,14 +513,14 @@ var _ = Describe("VirtualMachine Controller", func() {
 
 			setVMStatusV1Alpha4(ctx, vm, "PoweredOn", "")
 
-			result, err := reconciler.Reconcile(ctx, req)
+			result, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result.RequeueAfter).To(BeNumerically(">", 0))
 			Expect(mock.AcceptedKeys).To(BeEmpty())
 		})
 
 		It("should accept key on v1alpha4 VM with powerState=PoweredOn and primaryIP4", func() {
-			mock.PendingKeys = []string{vmName}
+			mock.PendingKeys = []string{saltCfgNS + "." + vmName}
 
 			vm := makeVM(vmName, saltCfgNS, map[string]string{AnnotationManaged: "true"})
 			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
@@ -420,13 +528,13 @@ var _ = Describe("VirtualMachine Controller", func() {
 
 			setVMStatusV1Alpha4(ctx, vm, "PoweredOn", "10.0.0.7")
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(mock.AcceptedKeys).To(ContainElement(vmName))
+			Expect(mock.AcceptedKeys).To(ContainElement(saltCfgNS + "." + vmName))
 		})
 
-		It("should accept key when VM is Running and pending key matches by name", func() {
-			mock.PendingKeys = []string{vmName, "other-vm"}
+		It("should accept key when VM is Running and a pending key is its minion ID", func() {
+			mock.PendingKeys = []string{saltCfgNS + "." + vmName, "other-vm"}
 
 			vm := makeVM(vmName, saltCfgNS, map[string]string{AnnotationManaged: "true"})
 			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
@@ -434,9 +542,9 @@ var _ = Describe("VirtualMachine Controller", func() {
 
 			setVMStatus(ctx, vm, "Running", "10.0.0.5")
 
-			result, err := reconciler.Reconcile(ctx, req)
+			result, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(mock.AcceptedKeys).To(ContainElement(vmName))
+			Expect(mock.AcceptedKeys).To(Equal([]string{saltCfgNS + "." + vmName}))
 			Expect(result.RequeueAfter).To(BeNumerically(">", 0),
 				"the next step is scheduled, not left to the event of the operator's own write")
 
@@ -444,9 +552,11 @@ var _ = Describe("VirtualMachine Controller", func() {
 			updated.SetGroupVersionKind(virtualMachineGVK)
 			Expect(k8sClient.Get(ctx, req.NamespacedName, updated)).To(Succeed())
 			Expect(updated.GetAnnotations()[AnnotationKeyStatus]).To(Equal("Accepted"))
-			Expect(updated.GetAnnotations()[AnnotationMinionID]).To(Equal(vmName))
-			Expect(updated.GetAnnotations()[AnnotationMatchMethod]).To(Equal(string(salt.MatchByName)))
+			Expect(updated.GetAnnotations()[AnnotationMinionID]).To(Equal(saltCfgNS + "." + vmName))
+			Expect(updated.GetAnnotations()[AnnotationMatchMethod]).To(Equal("name"))
 			Expect(updated.GetFinalizers()).To(ContainElement(saltFinalizer))
+			Expect(drainEvents(reconciler)).To(ContainElement(And(
+				HavePrefix("Normal SaltKeyAccepted "), HaveSuffix("(JID: jid-accept)"))))
 		})
 
 		It("should schedule the next pass after a highstate succeeds, so enforcement can arm", func() {
@@ -472,7 +582,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 			})
 			setVMStatus(ctx, vm, "Running", "10.0.0.5")
 
-			result, err := reconciler.Reconcile(ctx, req)
+			result, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 			updated := &unstructured.Unstructured{}
 			updated.SetGroupVersionKind(virtualMachineGVK)
@@ -508,7 +618,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 				})
 				setVMStatus(ctx, vm, "Running", "10.0.0.5")
 
-				_, err := reconciler.Reconcile(ctx, req)
+				_, err := reconcileStep(ctx, reconciler, req)
 				Expect(err).NotTo(HaveOccurred())
 				updated := &unstructured.Unstructured{}
 				updated.SetGroupVersionKind(virtualMachineGVK)
@@ -520,31 +630,35 @@ var _ = Describe("VirtualMachine Controller", func() {
 				for len(events) > 0 {
 					all = append(all, <-events)
 				}
-				Expect(all).To(ContainElement(HavePrefix("Warning " + wantReason + " ")))
+				Expect(all).To(ContainElement(And(HavePrefix("Warning "+wantReason+" "), HaveSuffix("(JID: jid-ping)"))))
 			},
 			Entry("master silent", []string{"2026-10-19T17:54:09"}, eventMasterSilent),
 			Entry("master reporting", []string{"2026-10-19T17:54:09", "2026-10-19T17:54:39"}, "SaltPingFailed"),
 			Entry("master presence unreadable", []string{""}, "SaltPingFailed"),
 		)
 
-		It("should accept key matching by IP when name does not match", func() {
-			mock.PendingKeys = []string{"10.0.1.100"}
+		DescribeTable("should accept no pending key but the exact minion ID",
+			func(pending func() string) {
+				mock.PendingKeys = []string{pending()}
 
-			vm := makeVM(vmName, saltCfgNS, map[string]string{AnnotationManaged: "true"})
-			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
-			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
+				vm := makeVM(vmName, saltCfgNS, map[string]string{AnnotationManaged: "true"})
+				Expect(k8sClient.Create(ctx, vm)).To(Succeed())
+				DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 
-			setVMStatus(ctx, vm, "Running", "10.0.1.100")
+				setVMStatus(ctx, vm, "Running", "10.0.1.100")
 
-			_, err := reconciler.Reconcile(ctx, req)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(mock.AcceptedKeys).To(ContainElement("10.0.1.100"))
-
-			updated := &unstructured.Unstructured{}
-			updated.SetGroupVersionKind(virtualMachineGVK)
-			Expect(k8sClient.Get(ctx, req.NamespacedName, updated)).To(Succeed())
-			Expect(updated.GetAnnotations()[AnnotationMatchMethod]).To(Equal(string(salt.MatchByIP)))
-		})
+				_, err := reconcileStep(ctx, reconciler, req)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(mock.AcceptedKeys).To(BeEmpty())
+				Expect(getVM(ctx, req.NamespacedName).GetAnnotations()).NotTo(HaveKey(AnnotationKeyStatus))
+			},
+			Entry("the bare VM name", func() string { return vmName }),
+			Entry("the VM name in upper case", func() string { return strings.ToUpper(vmName) }),
+			Entry("the VM's IP", func() string { return "10.0.1.100" }),
+			Entry("the VM's IP with the first octet moved last", func() string { return "0.1.100.10" }),
+			Entry("the VM name with a domain", func() string { return vmName + ".corp.internal" }),
+			Entry("the VM name in another namespace", func() string { return "other-ns." + vmName }),
+		)
 
 		It("should be idempotent: skip when already Accepted and finalizer present", func() {
 			vm := makeVM(vmName, saltCfgNS, map[string]string{
@@ -567,7 +681,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 
 			setVMStatus(ctx, vm, "Running", "10.0.0.5")
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(mock.AcceptedKeys).To(BeEmpty(), "should not call AcceptKey when already Accepted")
 		})
@@ -592,7 +706,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 
 			setVMStatus(ctx, vm, "Running", "10.0.0.5")
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(mock.AcceptedKeys).To(BeEmpty(), "should not call AcceptKey when already Accepted")
 
@@ -611,7 +725,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 
 			setVMStatus(ctx, vm, "Running", "10.0.0.5")
 
-			result, err := reconciler.Reconcile(ctx, req)
+			result, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result.RequeueAfter).To(BeNumerically(">", 0))
 			Expect(mock.AcceptedKeys).To(BeEmpty())
@@ -628,7 +742,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 
 			time.Sleep(3 * time.Second)
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 
 			updated := &unstructured.Unstructured{}
@@ -651,14 +765,14 @@ var _ = Describe("VirtualMachine Controller", func() {
 
 			time.Sleep(3 * time.Second)
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(getVM(ctx, req.NamespacedName).GetAnnotations()[AnnotationKeyStatus]).To(Equal("Failed"))
 			Expect(drainEvents(reconciler)).NotTo(ContainElement(ContainSubstring("SaltKeyTimeout")))
 		})
 
 		It("should accept a matching key that appears after the accept timeout", func() {
-			mock.PendingKeys = []string{vmName}
+			mock.PendingKeys = []string{saltCfgNS + "." + vmName}
 
 			vm := makeVM(vmName, saltCfgNS, map[string]string{
 				AnnotationManaged:   "true",
@@ -671,9 +785,9 @@ var _ = Describe("VirtualMachine Controller", func() {
 
 			time.Sleep(3 * time.Second)
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(mock.AcceptedKeys).To(ContainElement(vmName))
+			Expect(mock.AcceptedKeys).To(ContainElement(saltCfgNS + "." + vmName))
 			Expect(getVM(ctx, req.NamespacedName).GetAnnotations()[AnnotationKeyStatus]).To(Equal("Accepted"))
 		})
 
@@ -686,7 +800,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 
 			setVMStatus(ctx, vm, "Running", "10.0.0.5")
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("raas connection refused"))
 		})
@@ -728,7 +842,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 
 			updated := &unstructured.Unstructured{}
@@ -745,7 +859,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 
 			updated := &unstructured.Unstructured{}
@@ -755,6 +869,33 @@ var _ = Describe("VirtualMachine Controller", func() {
 			Expect(updated.GetAnnotations()[AnnotationHighstateJID]).To(Equal("mock-jid-00000000000000"))
 		})
 
+		It("should not wait inside the reconcile for the Day-2 pillar refresh's answer", func() {
+			old := map[string]string{AnnotationRoles: "web_server"}
+			live := map[string]string{AnnotationRoles: "web_server,db_server"}
+			vm := makeReadyVM(old, live)
+			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
+			mock.Unanswered = true
+
+			for range 2 {
+				result, err := reconciler.Reconcile(ctx, req)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(result.RequeueAfter).To(Equal(stepPollInterval))
+			}
+			Expect(mock.Refreshes).To(Equal(1))
+			updated := getVM(ctx, req.NamespacedName)
+			Expect(updated.GetAnnotations()[AnnotationSaltStatus]).To(Equal("Ready"))
+			Expect(updated.GetAnnotations()[AnnotationPendingStep]).To(ContainSubstring(`"fun":"saltutil.refresh_pillar"`))
+			Expect(updated.GetAnnotations()[AnnotationRolesHash]).To(Equal(vm.GetAnnotations()[AnnotationRolesHash]))
+
+			mock.Unanswered = false
+			_, err := reconciler.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			updated = getVM(ctx, req.NamespacedName)
+			Expect(updated.GetAnnotations()[AnnotationSaltStatus]).To(Equal("HighstateDispatched"))
+			Expect(updated.GetAnnotations()).NotTo(HaveKey(AnnotationPendingStep))
+		})
+
 		It("should dispatch on a cis-profile change with roles held constant", func() {
 			old := map[string]string{AnnotationRoles: "web_server", "salt.vcf.io/cis-profile": "dev-standard"}
 			live := map[string]string{AnnotationRoles: "web_server", "salt.vcf.io/cis-profile": "prod-strict"}
@@ -762,7 +903,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 
 			updated := &unstructured.Unstructured{}
@@ -779,7 +920,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 
 			updated := &unstructured.Unstructured{}
@@ -797,7 +938,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 
 			updated := &unstructured.Unstructured{}
@@ -859,7 +1000,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(getVM().GetAnnotations()[AnnotationSaltStatus]).To(Equal("Failed/Highstate"),
 				"a genuinely broken VM must stay visibly broken, never silently auto-retry")
@@ -872,7 +1013,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 
 			annotations := getVM().GetAnnotations()
@@ -891,7 +1032,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 				Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 				DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 
-				_, err := reconciler.Reconcile(ctx, req)
+				_, err := reconcileStep(ctx, reconciler, req)
 				Expect(err).NotTo(HaveOccurred())
 
 				annotations := getVM().GetAnnotations()
@@ -915,7 +1056,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(getVM().GetAnnotations()[AnnotationSaltStatus]).To(Equal("Failed/Highstate"))
 		})
@@ -936,7 +1077,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 				Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 				DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 
-				_, err := reconciler.Reconcile(ctx, req)
+				_, err := reconcileStep(ctx, reconciler, req)
 				Expect(err).NotTo(HaveOccurred())
 
 				annotations := getVM().GetAnnotations()
@@ -950,6 +1091,41 @@ var _ = Describe("VirtualMachine Controller", func() {
 			Entry("Failed/HighstateDispatch", "Failed/HighstateDispatch"),
 		)
 
+		It("should resend the newest recorded key on a first-chain retry, and retry later when RaaS refuses", func() {
+			vm := makeFirstChainFailedVM("Failed/Ping", map[string]string{
+				AnnotationRetryRequest:     "CHG0050002",
+				AnnotationMatchMethod:      matchMethodPreseed,
+				AnnotationMinionPublicKeys: `["pub-old","pub-new"]`,
+			})
+			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
+
+			mock.PreacceptErr = errors.New("RaaS is down")
+			_, err := reconcileStep(ctx, reconciler, req)
+			Expect(err).To(MatchError(ContainSubstring("RaaS is down")))
+			Expect(getVM().GetAnnotations()[AnnotationSaltStatus]).To(Equal("Failed/Ping"))
+			Expect(getVM().GetAnnotations()).NotTo(HaveKey(AnnotationRetryHandled))
+
+			mock.PreacceptErr = nil
+			_, err = reconcileStep(ctx, reconciler, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(mock.Preaccepted).To(Equal([]string{vmName + " pub-new"}))
+			Expect(getVM().GetAnnotations()[AnnotationSaltStatus]).To(BeEmpty())
+			Expect(drainEvents(reconciler)).To(ContainElement(And(
+				HavePrefix("Normal SaltReconvergenceRequested "), ContainSubstring("key resent"),
+				HaveSuffix("(JID: jid-preaccept)"))))
+		})
+
+		It("should not send a key on a first-chain retry of a VM that recorded none", func() {
+			vm := makeFirstChainFailedVM("Failed/Ping", map[string]string{AnnotationRetryRequest: "CHG0050003"})
+			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
+
+			_, err := reconcileStep(ctx, reconciler, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(mock.Preaccepted).To(BeEmpty())
+		})
+
 		It("should leave a first-chain failure alone without a trigger, and after handling one", func() {
 			vm := makeFirstChainFailedVM("Failed/Ping", map[string]string{
 				AnnotationRetryRequest: "CHG0050001",
@@ -958,7 +1134,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(getVM().GetAnnotations()[AnnotationSaltStatus]).To(Equal("Failed/Ping"))
 		})
@@ -969,7 +1145,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 			setBulkRetryToken("CHG0099998")
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 
 			annotations := getVM().GetAnnotations()
@@ -984,7 +1160,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 			setBulkRetryToken("CHG0099999")
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 
 			annotations := getVM().GetAnnotations()
@@ -1009,7 +1185,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 			setBulkRetryToken("CHG0099999")
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 
 			updated := getVM().GetAnnotations()
@@ -1034,7 +1210,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 
 			updated := getVM().GetAnnotations()
@@ -1043,7 +1219,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 		})
 
 		DescribeTable("should consume the retry request when a Day-2 run fails, so it is not run again",
-			func(failStep string, setup func(m *mockSaltClient)) {
+			func(failStep, wantEvent string, setup func(m *mockSaltClient)) {
 				state := map[string]string{AnnotationRoles: "web_server"}
 				annotations := mergeAnnotations(map[string]string{
 					AnnotationManaged:      "true",
@@ -1061,20 +1237,21 @@ var _ = Describe("VirtualMachine Controller", func() {
 				DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 				setup(mock)
 
-				_, err := reconciler.Reconcile(ctx, req)
+				_, err := reconcileStep(ctx, reconciler, req)
 				Expect(err).NotTo(HaveOccurred())
 				updated := getVM().GetAnnotations()
 				Expect(updated[AnnotationSaltStatus]).To(Equal(failStep))
 				Expect(updated[AnnotationRetryHandled]).To(Equal("CHG0042001"))
+				Expect(drainEvents(reconciler)).To(ContainElement(ContainSubstring(wantEvent)))
 
-				_, err = reconciler.Reconcile(ctx, req)
+				_, err = reconcileStep(ctx, reconciler, req)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(getVM().GetAnnotations()[AnnotationSaltStatus]).To(Equal(failStep))
 				Expect(mock.Pings).To(BeZero())
 			},
-			Entry("refresh_pillar fails", "Failed/PillarRefresh",
+			Entry("refresh_pillar fails", "Failed/PillarRefresh", "returned false (JID: jid-pillar)",
 				func(m *mockSaltClient) { m.PillarFails = true }),
-			Entry("the highstate dispatch fails", "Failed/HighstateDispatch",
+			Entry("the highstate dispatch fails", "Failed/HighstateDispatch", "raas unavailable",
 				func(m *mockSaltClient) { m.DispatchErr = errors.New("raas unavailable") }),
 		)
 
@@ -1117,7 +1294,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 				Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 				DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 
-				_, err := reconciler.Reconcile(ctx, req)
+				_, err := reconcileStep(ctx, reconciler, req)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(getVM().GetAnnotations()[AnnotationSaltStatus]).To(Equal("Failed/Highstate"),
 					"scheduled enforcement must leave terminal failures alone, not auto-retry them")
@@ -1128,7 +1305,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 				Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 				DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 
-				result, err := reconciler.Reconcile(ctx, req)
+				result, err := reconcileStep(ctx, reconciler, req)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(getVM().GetAnnotations()[AnnotationSaltStatus]).To(Equal("Ready"),
 					"a VM with no enforcementInterval must stay dormant regardless of how old its last highstate is")
@@ -1142,7 +1319,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 				Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 				DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 
-				result, err := reconciler.Reconcile(ctx, req)
+				result, err := reconcileStep(ctx, reconciler, req)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(getVM().GetAnnotations()[AnnotationSaltStatus]).To(Equal("Ready"))
 				Expect(result.RequeueAfter).To(BeNumerically(">", 22*time.Hour),
@@ -1170,7 +1347,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 				Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 				DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
 
-				_, err := reconciler.Reconcile(ctx, req)
+				_, err := reconcileStep(ctx, reconciler, req)
 				Expect(err).NotTo(HaveOccurred())
 
 				updated := getVM().GetAnnotations()
@@ -1178,64 +1355,6 @@ var _ = Describe("VirtualMachine Controller", func() {
 					"an overdue Ready VM must re-run the full chain, not just be marked")
 				Expect(updated[AnnotationHighstateStatus]).To(Equal("InProgress"))
 			})
-		})
-	})
-
-	Context("Intent hash format migration", func() {
-		var saltCfgNS string
-
-		BeforeEach(func() {
-			saltCfgNS = "migrate-" + randomSuffix()
-			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: saltCfgNS}}
-			Expect(k8sClient.Create(ctx, ns)).To(Succeed())
-			DeferCleanup(func() { _ = k8sClient.Delete(ctx, ns) })
-			makeSaltKeyConfig(ctx, saltCfgNS)
-			req.Namespace = saltCfgNS
-		})
-
-		makeReadyVMWithHash := func(roles, storedHash string) *unstructured.Unstructured {
-			GinkgoHelper()
-			vm := makeVM(vmName, saltCfgNS, map[string]string{
-				AnnotationManaged:    "true",
-				AnnotationKeyStatus:  "Accepted",
-				AnnotationMinionID:   vmName,
-				AnnotationSaltStatus: "Ready",
-				AnnotationReady:      "true",
-				AnnotationRoles:      roles,
-				AnnotationRolesHash:  storedHash,
-			})
-			vm.SetFinalizers([]string{saltFinalizer})
-			return vm
-		}
-
-		It("should adopt a pre-upgrade hash in place without dispatching", func() {
-			vm := makeReadyVMWithHash("web_server", computeLegacyRolesHash("web_server"))
-			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
-			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
-
-			_, err := reconciler.Reconcile(ctx, req)
-			Expect(err).NotTo(HaveOccurred())
-
-			updated := &unstructured.Unstructured{}
-			updated.SetGroupVersionKind(virtualMachineGVK)
-			Expect(k8sClient.Get(ctx, req.NamespacedName, updated)).To(Succeed())
-			Expect(updated.GetAnnotations()[AnnotationSaltStatus]).To(Equal("Ready"),
-				"migration must not dispatch")
-			Expect(updated.GetAnnotations()[AnnotationRolesHash]).To(HavePrefix(intentHashVersion))
-		})
-
-		It("should still dispatch when roles genuinely changed before the upgrade", func() {
-			vm := makeReadyVMWithHash("web_server,db_server", computeLegacyRolesHash("web_server"))
-			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
-			DeferCleanup(func() { _ = k8sClient.Delete(ctx, vm) })
-
-			_, err := reconciler.Reconcile(ctx, req)
-			Expect(err).NotTo(HaveOccurred())
-
-			updated := &unstructured.Unstructured{}
-			updated.SetGroupVersionKind(virtualMachineGVK)
-			Expect(k8sClient.Get(ctx, req.NamespacedName, updated)).To(Succeed())
-			Expect(updated.GetAnnotations()[AnnotationSaltStatus]).To(Equal("HighstateDispatched"))
 		})
 	})
 
@@ -1267,9 +1386,12 @@ var _ = Describe("VirtualMachine Controller", func() {
 			Expect(k8sClient.Get(ctx, req.NamespacedName, updated)).To(Succeed())
 			Expect(updated.GetDeletionTimestamp()).NotTo(BeNil())
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(mock.DeletedKeys).To(ContainElement(vmName))
+			Expect(drainEvents(reconciler)).To(ContainElement(And(
+				HavePrefix("Normal SaltKeyDeleted "), ContainSubstring("Salt key deleted"),
+				HaveSuffix("(JID: jid-delete)"))))
 
 			patch := client.MergeFrom(updated.DeepCopy())
 			updated.SetFinalizers(nil)
@@ -1286,7 +1408,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 			Expect(k8sClient.Delete(ctx, vm)).To(Succeed())
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(mock.DeletedKeys).To(ContainElement(vmName))
 
@@ -1310,7 +1432,7 @@ var _ = Describe("VirtualMachine Controller", func() {
 			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 			Expect(k8sClient.Delete(ctx, vm)).To(Succeed())
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(mock.DeletedKeys).To(BeEmpty())
 			Expect(drainEvents(reconciler)).To(BeEmpty())
@@ -1323,13 +1445,83 @@ var _ = Describe("VirtualMachine Controller", func() {
 			_ = k8sClient.Patch(ctx, updated, patch)
 		})
 
+		It("should delete the key and remove the finalizer of a VM unmanaged before its delete", func() {
+			vm := makeVM(vmName, saltCfgNS, map[string]string{
+				AnnotationManaged:   "false",
+				AnnotationKeyStatus: "Accepted",
+				AnnotationMinionID:  vmName,
+			})
+			vm.SetFinalizers([]string{"test.vcf.io/hold", saltFinalizer})
+			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, vm)).To(Succeed())
+
+			_, err := reconcileStep(ctx, reconciler, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(mock.DeletedKeys).To(ContainElement(vmName))
+			Expect(drainEvents(reconciler)).To(ContainElement(HavePrefix("Normal SaltKeyDeleted ")))
+
+			updated := getVM(ctx, req.NamespacedName)
+			Expect(updated.GetFinalizers()).NotTo(ContainElement(saltFinalizer))
+
+			patch := client.MergeFrom(updated.DeepCopy())
+			updated.SetFinalizers(nil)
+			_ = k8sClient.Patch(ctx, updated, patch)
+		})
+
+		It("should leave a deleted unmanaged VM alone when it does not carry the operator finalizer", func() {
+			vm := makeVM(vmName, saltCfgNS, map[string]string{
+				AnnotationManaged:   "false",
+				AnnotationKeyStatus: "Accepted",
+				AnnotationMinionID:  vmName,
+			})
+			vm.SetFinalizers([]string{"test.vcf.io/hold"})
+			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, vm)).To(Succeed())
+
+			_, err := reconcileStep(ctx, reconciler, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(mock.DeletedKeys).To(BeEmpty())
+			Expect(drainEvents(reconciler)).To(BeEmpty())
+
+			updated := getVM(ctx, req.NamespacedName)
+			patch := client.MergeFrom(updated.DeepCopy())
+			updated.SetFinalizers(nil)
+			_ = k8sClient.Patch(ctx, updated, patch)
+		})
+
+		It("should start no work on a live VM that was unmanaged", func() {
+			vm := makeVM(vmName, saltCfgNS, map[string]string{
+				AnnotationManaged:      "false",
+				AnnotationKeyStatus:    "Accepted",
+				AnnotationMinionID:     vmName,
+				AnnotationRetryRequest: "1",
+			})
+			vm.SetFinalizers([]string{saltFinalizer})
+			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
+			DeferCleanup(func() {
+				updated := getVM(ctx, req.NamespacedName)
+				patch := client.MergeFrom(updated.DeepCopy())
+				updated.SetFinalizers(nil)
+				_ = k8sClient.Patch(ctx, updated, patch)
+				_ = k8sClient.Delete(ctx, updated)
+			})
+
+			res, err := reconcileStep(ctx, reconciler, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(reconcile.Result{}))
+			Expect(mock.DeletedKeys).To(BeEmpty())
+			Expect(mock.Pings).To(BeZero())
+			Expect(drainEvents(reconciler)).To(BeEmpty())
+			Expect(getVM(ctx, req.NamespacedName).GetFinalizers()).To(ContainElement(saltFinalizer))
+		})
+
 		It("should skip key deletion when no MinionID annotation is present", func() {
 			vm := makeVM(vmName, saltCfgNS, map[string]string{AnnotationManaged: "true"})
 			vm.SetFinalizers([]string{"test.vcf.io/hold"})
 			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 			Expect(k8sClient.Delete(ctx, vm)).To(Succeed())
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(mock.DeletedKeys).To(BeEmpty(), "should not call DeleteKey if no MinionID annotation")
 
@@ -1352,14 +1544,15 @@ var _ = Describe("VirtualMachine Controller", func() {
 			Expect(k8sClient.Create(ctx, vm)).To(Succeed())
 			Expect(k8sClient.Delete(ctx, vm)).To(Succeed())
 
-			_, err := reconciler.Reconcile(ctx, req)
+			_, err := reconcileStep(ctx, reconciler, req)
 			Expect(err).NotTo(HaveOccurred(), "fire-and-forget: delete errors must not propagate")
 
 			updated := &unstructured.Unstructured{}
 			updated.SetGroupVersionKind(virtualMachineGVK)
 			Expect(k8sClient.Get(ctx, req.NamespacedName, updated)).To(Succeed())
 			Expect(updated.GetAnnotations()[AnnotationKeyStatus]).To(Equal("DeleteFailed"))
-			Expect(drainEvents(reconciler)).To(ContainElement(HavePrefix("Warning SaltKeyDeleteFailed ")))
+			Expect(drainEvents(reconciler)).To(ContainElement(And(
+				HavePrefix("Warning SaltKeyDeleteFailed "), HaveSuffix("(JID: jid-delete)"))))
 
 			patch := client.MergeFrom(updated.DeepCopy())
 			updated.SetFinalizers(nil)
@@ -1453,6 +1646,13 @@ var _ = Describe("VirtualMachine update filter", func() {
 			a[AnnotationSaltStatus] = "Ready"
 			a[AnnotationHighstateJID] = "20261019163758751561"
 			a[AnnotationRetryHandled] = "CHG1"
+			vm.SetAnnotations(a)
+		}, true),
+		Entry("the probe, the pending step and the stale key wait", func(vm *unstructured.Unstructured) {
+			a := vm.GetAnnotations()
+			a[AnnotationProbeJID] = "20261112150000000001"
+			a[AnnotationPendingStep] = `{"fun":"test.ping","jid":"20261112150000000002","at":"2026-11-12T15:00:00Z"}`
+			a[AnnotationStaleKeySince] = "2026-11-12T15:00:00Z"
 			vm.SetAnnotations(a)
 		}, true),
 		Entry("nothing but the resource version", func(*unstructured.Unstructured) {}, true),

@@ -1,4 +1,5 @@
 #@ load("@ytt:data", "data")
+#@ load("credential-provider.lib.yml", "pod_annotations", "pod_security_context", "volumes", "sidecars", "manager_args", "manager_mounts", "automount_api_token")
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -19,16 +20,20 @@ spec:
     metadata:
       annotations:
         kubectl.kubernetes.io/default-container: manager
+        #@ for k, v in pod_annotations("sidecar").items():
+        #@yaml/text-templated-strings
+        (@= k @): #@ v
+        #@ end
       labels:
         control-plane: controller-manager
         app.kubernetes.io/name: vcf-salt-operator
     spec:
       serviceAccountName: controller-manager
+      #@ if not automount_api_token():
+      automountServiceAccountToken: false
+      #@ end
       terminationGracePeriodSeconds: 10
-      securityContext:
-        runAsNonRoot: true
-        seccompProfile:
-          type: RuntimeDefault
+      securityContext: #@ pod_security_context()
       #@ if data.values.imagePullSecret.dockerconfigjson != "":
       imagePullSecrets:
       - name: registry-credentials
@@ -36,6 +41,9 @@ spec:
       volumes:
       - name: tmp
         emptyDir: {}
+      #@ for v in volumes():
+      - #@ v
+      #@ end
       containers:
       - name: manager
         image: #@ "{}:{}".format(data.values.image.repository, data.values.image.tag)
@@ -46,6 +54,9 @@ spec:
         - --health-probe-bind-address=:8081
         - --metrics-bind-address=0
         - #@ "--default-connection-secret={}".format(data.values.raas.connectionSecret)
+        #@ if len(data.values.raas.tenantConnections) > 0:
+        - #@ "--tenant-connection-secrets={}".format(",".join(["{}-{}".format(data.values.raas.connectionSecret, t.name) for t in data.values.raas.tenantConnections]))
+        #@ end
         #@ if len(data.values.enrolment.namespaces) > 0:
         - #@ "--enrol-namespaces={}".format(",".join(data.values.enrolment.namespaces))
         #@ end
@@ -59,6 +70,10 @@ spec:
         - #@ "--enrol-exclude-prefixes={}".format(data.values.enrolment.excludePrefixes)
         #@ end
         - #@ "--enrol-key-acceptance={}".format(data.values.enrolment.keyAcceptance)
+        - #@ "--minion-key-bits={}".format(data.values.minionKeyBits)
+        #@ for a in manager_args():
+        - #@ a
+        #@ end
         env:
         - name: POD_NAMESPACE
           valueFrom:
@@ -67,6 +82,9 @@ spec:
         volumeMounts:
         - name: tmp
           mountPath: /tmp
+        #@ for m in manager_mounts():
+        - #@ m
+        #@ end
         securityContext:
           readOnlyRootFilesystem: true
           allowPrivilegeEscalation: false
@@ -91,3 +109,6 @@ spec:
           requests:
             cpu: #@ data.values.resources.requests.cpu
             memory: #@ data.values.resources.requests.memory
+      #@ for c in sidecars():
+      - #@ c
+      #@ end

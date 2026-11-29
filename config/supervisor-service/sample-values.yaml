@@ -3,8 +3,6 @@
 namespace: vcf-salt-operator-system
 
 image:
-  repository: ghcr.io/stanimir-kozarev/vcf-salt-operator
-  tag: "0.2.0"
   pullPolicy: IfNotPresent
 
 resources:
@@ -19,7 +17,6 @@ imagePullSecret:
   dockerconfigjson: ""
 
 raas:
-  defaultInsecureSkipVerify: false
   connectionSecret: raas-connection
   connection:
     url: ""
@@ -27,13 +24,44 @@ raas:
     username: ""
     password: ""
     insecureSkipVerify: false
+    caBundle: ""
+    masterPublicKey: ""
+    intentHash: v2
+    keyProof: "on"
+  tenantConnections: []
+  credentialProvider:
+    type: none
+    image: ""
+    refreshInterval: 5m
+    tokenAudience: vcf-salt-operator
+    cyberark:
+      applianceURL: ""
+      account: ""
+      authnJWTServiceID: ""
+      sslCertificate: ""
+      usernamePath: ""
+      passwordPath: ""
+    vault:
+      address: ""
+      namespace: ""
+      authMethod: jwt
+      authPath: ""
+      role: ""
+      caCert: ""
+      tlsServerName: ""
+      kvVersion: 2
+      secretPath: ""
+      usernameKey: username
+      passwordKey: password
 
 enrolment:
   namespaces: []
   all: false
   namespaceSelector: ""
   excludePrefixes: ""
-  keyAcceptance: discovery
+  keyAcceptance: preseed
+
+minionKeyBits: 3072
 
 scavenger:
   excludeMinions: ""
@@ -41,3 +69,4 @@ scavenger:
 rbac:
   tenantCredentialSecrets: true
   preseedKeys: false
+  restrictWrites: true

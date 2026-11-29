@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -14,9 +15,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/client/config"
@@ -28,19 +27,12 @@ import (
 	"github.com/stanimir-kozarev/vcf-salt-operator/pkg/salt"
 )
 
-var vmGVK = schema.GroupVersionKind{
-	Group:   "vmoperator.vmware.com",
-	Version: "v1alpha4",
-	Kind:    "VirtualMachine",
-}
-
-const annotationMinionID = "salt.vcf.io/minion-id"
-
 const defaultDryRun = true
 
 type saltClientFactory func(
 	raasURL, username, password, masterID string,
 	skipTLSVerify bool,
+	caBundle string,
 	log logr.Logger,
 ) salt.Client
 
@@ -53,8 +45,12 @@ func main() {
 		"Report stale keys without deleting them. Pass --dry-run=false to actually delete")
 	flag.StringVar(&defaultConnection.SecretName, raasconn.DefaultConnectionFlag, "",
 		"Secret in the scavenger's namespace holding the default RaaS connection, as for the operator")
+	flag.StringVar(&defaultConnection.CredentialFile, raasconn.CredentialFileFlag, "",
+		"JSON file with the username and password of the default RaaS connection, as for the operator")
 	flag.StringVar(&defaultConnection.Namespace, "default-connection-namespace", os.Getenv("POD_NAMESPACE"),
 		"Namespace of the default connection Secret. Defaults to the POD_NAMESPACE environment variable.")
+	flag.Func(raasconn.TenantSecretsFlag, "Comma-separated platform connection Secrets, as for the operator",
+		func(v string) error { defaultConnection.TenantSecrets = raasconn.ParseList(v); return nil })
 	flag.StringVar(&excludeMinions, "exclude-minions", "",
 		"Comma-separated glob patterns of minion IDs never scavenged, such as the master's own minion and "+
 			"any minion that is not a VM, for example saltmaster,infra-*")
@@ -85,8 +81,10 @@ func main() {
 		log.Info("Running in dry-run mode, no keys will be deleted")
 	}
 
-	newSaltClient := func(raasURL, username, password, masterID string, skipTLS bool, log logr.Logger) salt.Client {
-		return salt.NewRaaSClient(raasURL, username, password, masterID, skipTLS, log)
+	newSaltClient := func(
+		raasURL, username, password, masterID string, skipTLS bool, caBundle string, log logr.Logger,
+	) salt.Client {
+		return salt.NewRaaSClient(raasURL, username, password, masterID, skipTLS, caBundle, log)
 	}
 	if err := scavenge(ctx, k8sClient, dryRun, exclude, defaultConnection, newSaltClient); err != nil {
 		log.Error(err, "Scavenge run failed")
@@ -145,20 +143,23 @@ func scavenge(
 				"namespace", cfg.Namespace, "name", cfg.Name)
 			continue
 		}
-		g, ok := groups[conn.URL]
+		key := conn.URL + " " + conn.MasterID
+		g, ok := groups[key]
 		if !ok {
 			g = &raasGroup{conn: conn}
-			groups[conn.URL] = g
+			groups[key] = g
 		}
 		g.namespaces = append(g.namespaces, cfg.Namespace)
 	}
 
-	for url, g := range groups {
+	var failed []error
+	for key, g := range groups {
 		if err := scavengeRaasGroup(ctx, k8sClient, g, dryRun, exclude, newSaltClient); err != nil {
-			log.Error(err, "Failed to scavenge RaaS group", "raasURL", url)
+			log.Error(err, "Failed to scavenge RaaS group", "raasURL", g.conn.URL, "masterID", g.conn.MasterID)
+			failed = append(failed, fmt.Errorf("RaaS group %s: %w", key, err))
 		}
 	}
-	return nil
+	return errors.Join(failed...)
 }
 
 func scavengeRaasGroup(
@@ -174,12 +175,10 @@ func scavengeRaasGroup(
 
 	saltClient := newSaltClient(
 		conn.URL, conn.Username, conn.Password,
-		conn.MasterID, conn.SkipTLSVerify, log.WithName("raas"),
+		conn.MasterID, conn.SkipTLSVerify, conn.CABundle, log.WithName("raas"),
 	)
 
-	loginCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	if err := saltClient.Login(loginCtx); err != nil {
+	if err := saltClient.Login(ctx); err != nil {
 		return fmt.Errorf("login to RaaS: %w", err)
 	}
 
@@ -196,8 +195,7 @@ func scavengeRaasGroup(
 	for _, ns := range g.namespaces {
 		nsMinions, err := liveVMMinionIDs(ctx, k8sClient, ns)
 		if err != nil {
-			log.Error(err, "Could not list live VMs — skipping this RaaS group", "namespace", ns)
-			return nil
+			return fmt.Errorf("list live VMs in namespace %s: %w", ns, err)
 		}
 		for id := range nsMinions {
 			liveMinions[id] = true
@@ -205,6 +203,7 @@ func scavengeRaasGroup(
 	}
 
 	deleted, stale, excluded := 0, 0, 0
+	denied := false
 	for _, key := range acceptedKeys {
 		if liveMinions[key] {
 			continue
@@ -218,8 +217,18 @@ func scavengeRaasGroup(
 			log.Error(nil, "Accepted key has no correlated VM, not deleting in dry-run mode", "minionID", key)
 			continue
 		}
+		if denied {
+			log.Error(nil, "Accepted key has no correlated VM, not deleting without the wheel permission",
+				"minionID", key)
+			continue
+		}
 		log.Error(nil, "Accepted key has no correlated VM, deleting", "minionID", key)
-		if err := saltClient.DeleteKey(ctx, key); err != nil {
+		if _, err := saltClient.DeleteKey(ctx, key); errors.Is(err, salt.ErrPermissionDenied) {
+			denied = true
+			log.Error(err, "The RaaS account may not delete keys. Deleting stale keys needs a role with "+
+				"cmd-wheel-run, such as the broader operator role. Reporting the remaining stale keys "+
+				"without deleting them", "minionID", key)
+		} else if err != nil {
 			log.Error(err, "Could not delete stale key, continuing", "minionID", key)
 		} else {
 			log.Info("Deleted stale Salt key", "minionID", key)
@@ -233,6 +242,7 @@ func scavengeRaasGroup(
 		"excluded", excluded,
 		"staleFound", stale,
 		"deleted", deleted,
+		"deletePermissionDenied", denied,
 	)
 	return nil
 }
@@ -257,20 +267,14 @@ func splitList(v string) []string {
 }
 
 func liveVMMinionIDs(ctx context.Context, k8sClient client.Client, namespace string) (map[string]bool, error) {
-	vmList := &unstructured.UnstructuredList{}
-	vmList.SetGroupVersionKind(schema.GroupVersionKind{
-		Group:   vmGVK.Group,
-		Version: vmGVK.Version,
-		Kind:    vmGVK.Kind + "List",
-	})
-	if err := k8sClient.List(ctx, vmList, client.InNamespace(namespace)); err != nil {
+	list := &saltv1alpha1.SaltMinionList{}
+	if err := k8sClient.List(ctx, list, client.InNamespace(namespace)); err != nil {
 		return nil, err
 	}
-
-	result := make(map[string]bool, len(vmList.Items))
-	for _, vm := range vmList.Items {
-		if id := vm.GetAnnotations()[annotationMinionID]; id != "" {
-			result[id] = true
+	result := make(map[string]bool, len(list.Items))
+	for _, m := range list.Items {
+		if m.Status.MinionID != "" && m.DeletionTimestamp.IsZero() {
+			result[m.Status.MinionID] = true
 		}
 	}
 	return result, nil

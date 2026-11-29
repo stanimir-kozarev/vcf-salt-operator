@@ -8,11 +8,18 @@ regions:
       raasUsername: render-only
       raasPassword: render-only
       raasInsecureSkipVerify: true
+      raasCABundle: ""
+      raasMasterPublicKey: ""
+      raasIntentHash: v2
+      raasKeyProof: "on"
+      tenantConnections: []
       enrolNamespaces: [team-alpha]
       enrolAllNamespaces: false
       enrolNamespaceSelector: ""
       enrolKeyAcceptance: discovery
       preseedKeys: false
+      restrictWrites: false
+      minionKeyBits: 3072
       scavengerExcludeMinions: saltmaster
 system:
   vcfDepotFqdn: vcf-depot.kube-system.svc

@@ -29,8 +29,8 @@ config/supervisor-service/
 ## Build and release (public registry)
 
 ```sh
-make supervisor-release VERSION=0.2.0 \
-    IMG=ghcr.io/stanimir-kozarev/vcf-salt-operator:0.2.0
+make supervisor-release VERSION=0.7.0 \
+    IMG=ghcr.io/stanimir-kozarev/vcf-salt-operator:0.7.0
 ```
 
 Produces `dist/vcf-salt-operator-supervisorservice-<VERSION>.yaml` with
@@ -41,31 +41,31 @@ Produces `dist/vcf-salt-operator-supervisorservice-<VERSION>.yaml` with
 Relocate the official, already-signed release from `ghcr.io` into the air-gapped registry, rather
 than rebuilding from source. This is what carries CI's provenance across the gap intact - both the
 always-on public signature and, if configured, the organization signature the Supervisor itself
-trusts. Two files cross the gap; the tar is the only large one, typically ~50 MB for a distroless
+trusts. Two files cross the gap, and the tar is the only large one, typically ~50 MB for a distroless
 Go operator.
 
 `imgpkg copy` never carries a cosign signature unless `--cosign-signatures` is passed explicitly -
 omit it on either hop below and the destination bundle ends up silently unsigned, with no error.
-`make supervisor-offline-tar` and `make supervisor-offline-import` already pass it; the manual
-fallback commands do too.
+`make supervisor-offline-tar` and `make supervisor-offline-import` already pass it, and so do the manual
+fallback commands.
 
 **On a machine with internet access to `ghcr.io`** (needs `imgpkg`; does not need Docker, `kbld`,
 or this repository checked out):
 
 ```sh
 # 1. Bundle + every image it references, packed into one tar, signatures included.
-make supervisor-offline-tar VERSION=0.2.0 \
-    BUNDLE_IMG=ghcr.io/stanimir-kozarev/vcf-salt-operator-bundle:0.2.0
+make supervisor-offline-tar VERSION=0.7.0 \
+    BUNDLE_IMG=ghcr.io/stanimir-kozarev/vcf-salt-operator-bundle:0.7.0
 
 # 2. The upload-ready Service YAML for this version.
-make supervisor-service-yaml VERSION=0.2.0 \
-    BUNDLE_IMG=ghcr.io/stanimir-kozarev/vcf-salt-operator-bundle:0.2.0
+make supervisor-service-yaml VERSION=0.7.0 \
+    BUNDLE_IMG=ghcr.io/stanimir-kozarev/vcf-salt-operator-bundle:0.7.0
 ```
 
 Transfer these three files to the lab:
 
-- `dist/vcf-salt-operator-airgap-0.2.0.tar`
-- `dist/vcf-salt-operator-supervisorservice-0.2.0.yaml`
+- `dist/vcf-salt-operator-airgap-0.7.0.tar`
+- `dist/vcf-salt-operator-supervisorservice-0.7.0.yaml`
 - `config/supervisor-service/sample-values.yaml`
 
 **On the lab jump host** (needs `imgpkg` + access to Nexus/Harbor + vSphere Client):
@@ -74,22 +74,22 @@ Transfer these three files to the lab:
 docker login nexus.corp
 
 make supervisor-offline-import \
-    TAR=vcf-salt-operator-airgap-0.2.0.tar \
+    TAR=vcf-salt-operator-airgap-0.7.0.tar \
     DEST_REPO=nexus.corp/vcf/vcf-salt-operator-bundle \
-    SERVICE_YAML=vcf-salt-operator-supervisorservice-0.2.0.yaml
+    SERVICE_YAML=vcf-salt-operator-supervisorservice-0.7.0.yaml
 ```
 
 If the lab has no `make`, run the two underlying commands directly:
 
 ```sh
-imgpkg copy --tar vcf-salt-operator-airgap-0.2.0.tar \
+imgpkg copy --tar vcf-salt-operator-airgap-0.7.0.tar \
     --to-repo nexus.corp/vcf/vcf-salt-operator-bundle \
     --cosign-signatures \
     --lock-output bundle.lock.yml
 
 DIGEST=$(awk '/image:/{print $2; exit}' bundle.lock.yml)
 sed -E -i.bak "/imgpkgBundle:/,/image:/ s|image:[[:space:]]+.*vcf-salt-operator-bundle.*|image: $DIGEST|" \
-    vcf-salt-operator-supervisorservice-0.2.0.yaml
+    vcf-salt-operator-supervisorservice-0.7.0.yaml
 ```
 
 ### What survives the transfer, and how to check it
@@ -109,10 +109,10 @@ The two signatures behave differently on the lab side, once nothing there can re
 
 Then, on the Supervisor:
 
-- Edit `sample-values.yaml`: set `image.repository` to
-  `nexus.corp/vcf/vcf-salt-operator` and fill `imagePullSecret.dockerconfigjson`.
-- Upload `vcf-salt-operator-supervisorservice-0.2.0.yaml` via
-  **Workload Management → Services → Add New Service**.
+- Edit `sample-values.yaml`: fill `imagePullSecret.dockerconfigjson` and leave `image` unset, since
+  kapp-controller points the image reference at the copy `imgpkg copy` relocated.
+- Upload `vcf-salt-operator-supervisorservice-<VERSION>.yaml` via
+  **Supervisor Management → Services → Add New Service**.
 - Install on the Supervisor and paste `sample-values.yaml`.
 
 ### Building from source instead
@@ -124,25 +124,25 @@ Sigstore's ephemeral Fulcio identity, so this path carries no signature of any k
 one yourself with `make supervisor-sign` (see [Signing](#signing) above) - before or after the
 transfer, either point works, since signing needs a certificate, not network access.
 
-**On the build machine** (needs Docker + `imgpkg` + `kbld`; no access to the lab):
+**On the build machine** (needs Docker, `imgpkg` and `kbld`, and no access to the lab):
 
 ```sh
 # 1. Run a local registry so the bundle can be built without a real one.
 docker run -d -p 5000:5000 --restart=always --name localreg registry:2
 
 # 2. Build and stage operator image + bundle locally.
-make supervisor-bundle VERSION=0.2.0 \
-    IMG=localhost:5000/vcf-salt-operator:0.2.0 \
-    BUNDLE_IMG=localhost:5000/vcf-salt-operator-bundle:0.2.0
+make supervisor-bundle VERSION=0.7.0 \
+    IMG=localhost:5000/vcf-salt-operator:0.7.0 \
+    BUNDLE_IMG=localhost:5000/vcf-salt-operator-bundle:0.7.0
 
 # 3. Emit the Service YAML.
-make supervisor-service-yaml VERSION=0.2.0 \
-    BUNDLE_IMG=localhost:5000/vcf-salt-operator-bundle:0.2.0
+make supervisor-service-yaml VERSION=0.7.0 \
+    BUNDLE_IMG=localhost:5000/vcf-salt-operator-bundle:0.7.0
 
 # 4. Pack bundle + images into a single tar. Nothing is signed yet, so
 #    --cosign-signatures has nothing to carry at this point.
-make supervisor-offline-tar VERSION=0.2.0 \
-    BUNDLE_IMG=localhost:5000/vcf-salt-operator-bundle:0.2.0
+make supervisor-offline-tar VERSION=0.7.0 \
+    BUNDLE_IMG=localhost:5000/vcf-salt-operator-bundle:0.7.0
 ```
 
 From here, transfer and import exactly as in the recommended path above, substituting these files
@@ -150,24 +150,24 @@ for the `ghcr.io`-sourced ones.
 
 ## Relocate to a private registry (online)
 
-Use `imgpkg copy`, not `imgpkg push` — it rewrites `.imgpkg/images.yml` inside
+Use `imgpkg copy`, not `imgpkg push`, since it rewrites `.imgpkg/images.yml` inside
 the bundle so both the bundle *and* the referenced operator/scavenger images
 resolve at Nexus.
 
 ```sh
 # 1. Build and push the source bundle (once, to any reachable registry).
-make supervisor-bundle VERSION=0.2.0 \
-    IMG=ghcr.io/stanimir-kozarev/vcf-salt-operator:0.2.0
+make supervisor-bundle VERSION=0.7.0 \
+    IMG=ghcr.io/stanimir-kozarev/vcf-salt-operator:0.7.0
 
 # 2. Relocate bundle + images to Nexus.
 docker login nexus.corp
 make supervisor-relocate \
-    BUNDLE_IMG=ghcr.io/stanimir-kozarev/vcf-salt-operator-bundle:0.2.0 \
+    BUNDLE_IMG=ghcr.io/stanimir-kozarev/vcf-salt-operator-bundle:0.7.0 \
     DEST_REPO=nexus.corp/vcf/vcf-salt-operator-bundle
 
 # 3. Regenerate the Supervisor Service YAML; it picks up the Nexus digest
 #    from dist/supervisor-bundle.lock.yml.
-make supervisor-service-yaml VERSION=0.2.0
+make supervisor-service-yaml VERSION=0.7.0
 ```
 
 On the Supervisor:
@@ -192,8 +192,8 @@ route on a Supervisor, since the service namespace is not writable through suppo
 tools. A namespace is then enrolled
 by a `SaltKeyConfig` with no connection fields, and its tenants never hold RaaS credentials.
 
-`rbac.tenantCredentialSecrets` (default `true`) keeps the older enrolment working, where a
-`SaltKeyConfig` names a credentials Secret in its own namespace, by granting the operator
+`rbac.tenantCredentialSecrets` (default `true`) lets a `SaltKeyConfig` name a credentials
+Secret in its own namespace, by granting the operator
 cluster-wide `get` on Secrets. Set it `false` once every namespace uses the default
 connection. A VCF Service install needs it `false`, since VCF 9.1 refuses an unsigned
 service's cluster-wide Secret reads.
@@ -205,7 +205,7 @@ running the scavenger with `--dry-run=false`.
 
 ## Upload and install
 
-1. vSphere Client → **Workload Management → Services → Add New Service**
+1. vSphere Client → **Supervisor Management → Services → Add New Service**
 2. Upload `dist/vcf-salt-operator-supervisorservice-<VERSION>.yaml`
 3. Accept the EULA, finish registration.
 4. Service card → **Actions → Install on Supervisors**
@@ -260,7 +260,7 @@ make supervisor-sign \
     IMG_DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "$IMG")
 ```
 
-`COSIGN_KEY` may be a local key file or a [cosign KMS reference](https://docs.sigstore.dev/cosign/key-management/overview/)
+`COSIGN_KEY` may be a local key file or a [cosign KMS reference](https://docs.sigstore.dev/cosign/key_management/overview/)
 (`azurekms://...`, `awskms://...`, `gcpkms://...`, `hashivault://...`) if your certificate's
 private key lives in a cloud HSM rather than a file - the Supervisor only inspects the certificate
 and chain, not how the key itself is stored. Since June 2023, CA/Browser Forum baseline
@@ -275,7 +275,7 @@ key is password-encrypted). It's skipped cleanly, with the release still shippin
 signature only, if they're unset - so forking this repo and adding your own secrets is enough to
 also sign your own builds with a Supervisor-trusted certificate, without touching the workflow
 itself. `COSIGN_PRIVATE_KEY` follows the same file-or-KMS-reference rule as `make supervisor-sign`
-above; if it's a KMS reference, add whatever cloud login step your provider needs before the signing
+above. If it's a KMS reference, add whatever cloud login step your provider needs before the signing
 step so cosign can authenticate to it.
 
 Both signatures are always by **digest**, never by tag - if the tag moves, a tag-based signature no

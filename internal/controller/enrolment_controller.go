@@ -21,6 +21,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	saltv1alpha1 "github.com/stanimir-kozarev/vcf-salt-operator/api/v1alpha1"
+	"github.com/stanimir-kozarev/vcf-salt-operator/internal/raasconn"
 )
 
 const (
@@ -135,6 +136,17 @@ func (r *EnrolmentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	log.Info("Enrolled namespace with the default RaaS connection",
 		"namespace", ns.Name, "keyAcceptance", cfg.Spec.KeyAcceptance)
 	return ctrl.Result{}, nil
+}
+
+func DefaultConnectionMissing(ctx context.Context, r client.Reader, def raasconn.Default) (bool, error) {
+	if !def.Configured() {
+		return false, nil
+	}
+	err := r.Get(ctx, types.NamespacedName{Namespace: def.Namespace, Name: def.SecretName}, &corev1.Secret{})
+	if apierrors.IsNotFound(err) {
+		return true, nil
+	}
+	return false, err
 }
 
 func ReleaseEnrolled(ctx context.Context, c client.Client) (int, error) {

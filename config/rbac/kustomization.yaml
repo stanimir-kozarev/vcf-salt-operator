@@ -26,4 +26,5 @@ resources:
 - saltkeyconfig_admin_role.yaml
 - saltkeyconfig_editor_role.yaml
 - saltkeyconfig_viewer_role.yaml
+- saltminion_viewer_role.yaml
 

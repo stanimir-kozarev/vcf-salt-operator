@@ -3,6 +3,7 @@
 # It should be run by config/default
 resources:
 - bases/salt.vcf.io_saltkeyconfigs.yaml
+- bases/salt.vcf.io_saltminions.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

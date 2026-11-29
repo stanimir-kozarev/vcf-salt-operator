@@ -1,4 +1,5 @@
 #@ load("@ytt:data", "data")
+#@ load("credential-provider.lib.yml", "enabled", "pod_annotations", "volumes", "init_containers", "manager_args", "manager_mounts", "POD_USER", "automount_api_token")
 ---
 apiVersion: batch/v1
 kind: CronJob
@@ -15,10 +16,28 @@ spec:
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
+      backoffLimit: 1
       template:
+        #@ if pod_annotations("init"):
+        metadata:
+          annotations:
+            #@ for k, v in pod_annotations("init").items():
+            #@yaml/text-templated-strings
+            (@= k @): #@ v
+            #@ end
+        #@ end
         spec:
           serviceAccountName: vcf-salt-scavenger
-          restartPolicy: OnFailure
+          #@ if not automount_api_token():
+          automountServiceAccountToken: false
+          #@ end
+          #@ if enabled():
+          securityContext:
+            runAsUser: #@ POD_USER
+            runAsGroup: #@ POD_USER
+            fsGroup: #@ POD_USER
+          #@ end
+          restartPolicy: Never
           #@ if data.values.imagePullSecret.dockerconfigjson != "":
           imagePullSecrets:
           - name: registry-credentials
@@ -26,6 +45,12 @@ spec:
           volumes:
           - name: tmp
             emptyDir: {}
+          #@ for v in volumes():
+          - #@ v
+          #@ end
+          #@ if enabled():
+          initContainers: #@ init_containers()
+          #@ end
           containers:
           - name: scavenger
             image: #@ "{}:{}".format(data.values.image.repository, data.values.image.tag)
@@ -33,6 +58,12 @@ spec:
             command: ["/scavenger"]
             args:
             - #@ "--default-connection-secret={}".format(data.values.raas.connectionSecret)
+            #@ if len(data.values.raas.tenantConnections) > 0:
+            - #@ "--tenant-connection-secrets={}".format(",".join(["{}-{}".format(data.values.raas.connectionSecret, t.name) for t in data.values.raas.tenantConnections]))
+            #@ end
+            #@ for a in manager_args():
+            - #@ a
+            #@ end
             #@ if data.values.scavenger.excludeMinions != "":
             - #@ "--exclude-minions={}".format(data.values.scavenger.excludeMinions)
             #@ end
@@ -44,6 +75,9 @@ spec:
             volumeMounts:
             - name: tmp
               mountPath: /tmp
+            #@ for m in manager_mounts():
+            - #@ m
+            #@ end
             resources:
               requests:
                 cpu: 50m

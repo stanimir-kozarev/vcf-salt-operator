@@ -45,3 +45,20 @@ jobs:
         run: |
           pip install pyyaml
           make render-check
+
+  runner-test:
+    name: Test the key runner
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run the runner tests
+        run: |
+          pip install salt==3008.5
+          make runner-test

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -30,8 +31,11 @@ const (
 	ReasonIncompleteSpec     = raasconn.ReasonIncompleteSpec
 	ReasonDefaultNotSet      = raasconn.ReasonDefaultNotSet
 	ReasonConnectionMismatch = raasconn.ReasonConnectionMismatch
+	ReasonCredentialMissing  = raasconn.ReasonCredentialMissing
+	ReasonCredentialInvalid  = raasconn.ReasonCredentialInvalid
 	ReasonInvalidDuration    = "InvalidDuration"
 	ReasonInvalidSelector    = "InvalidSelector"
+	ReasonMasterKeyMissing   = "MasterPublicKeyMissing"
 )
 
 const secretRetryInterval = 30 * time.Second
@@ -41,6 +45,9 @@ var secretReasons = map[string]bool{
 	ReasonSecretInvalid:      true,
 	ReasonGetSecretFailed:    true,
 	ReasonConnectionMismatch: true,
+	ReasonCredentialMissing:  true,
+	ReasonCredentialInvalid:  true,
+	ReasonMasterKeyMissing:   true,
 }
 
 type SaltKeyConfigReconciler struct {
@@ -126,16 +133,31 @@ func (r *SaltKeyConfigReconciler) validate(ctx context.Context, cfg *saltv1alpha
 		}
 		return base
 	}
+	if cfg.Spec.KeyAcceptance == saltv1alpha1.KeyAcceptancePreseed && conn.MasterPubKey == "" {
+		base.Status = metav1.ConditionFalse
+		base.Reason = ReasonMasterKeyMissing
+		base.Message = errMasterPublicKeyMissing.Error()
+		return base
+	}
 
 	base.Status = metav1.ConditionTrue
 	base.Reason = ReasonReady
-	if conn.Source == raasconn.SourceDefaultConnection {
-		base.Message = "Using the operator's default RaaS connection, TLS verification on"
-		if conn.SkipTLSVerify {
-			base.Message = "Using the operator's default RaaS connection, TLS verification skipped"
-		}
-	} else {
+	var using string
+	switch {
+	case conn.Source == raasconn.SourceDefaultConnection:
+		using = "Using the operator's default RaaS connection"
+	case strings.HasPrefix(conn.Source, raasconn.SourceTenantPrefix):
+		using = "Using the platform connection " + strings.TrimPrefix(conn.Source, raasconn.SourceTenantPrefix)
+	default:
 		base.Message = "Credentials Secret found and valid"
+		return base
+	}
+	base.Message = using + ", TLS verification on"
+	if conn.SkipTLSVerify {
+		base.Message = using + ", TLS verification skipped"
+	}
+	if conn.CABundle != "" {
+		base.Message = using + ", TLS verification on with its CA bundle"
 	}
 	return base
 }

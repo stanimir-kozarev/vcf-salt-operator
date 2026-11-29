@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +19,14 @@ import (
 
 	"github.com/go-logr/logr"
 )
+
+const loginTimeout = 60 * time.Second
+
+var ErrLoginRejected = errors.New("RaaS rejected the username or password")
+
+var ErrPermissionDenied = errors.New("the RaaS account lacks the permission")
+
+const raasPermissionDeniedCode = 3005
 
 type JIDResult struct {
 	MinionID string
@@ -60,21 +70,257 @@ type Client interface {
 	Login(ctx context.Context) error
 	ListPendingKeys(ctx context.Context) ([]string, error)
 	ListAcceptedKeys(ctx context.Context) ([]string, error)
-	AcceptKey(ctx context.Context, minionID string) error
-	DeleteKey(ctx context.Context, minionID string) error
-	TestPing(ctx context.Context, minionID string) (bool, error)
-	RefreshPillar(ctx context.Context, minionID string) (bool, error)
-	DispatchHighstate(ctx context.Context, minionID string) (string, error)
+	AcceptKey(ctx context.Context, minionID string) (string, error)
+	DeleteKey(ctx context.Context, minionID string) (string, error)
+	TestPing(ctx context.Context, minionID string) (string, bool, error)
+	DispatchPing(ctx context.Context, minionID string) (string, error)
+	DispatchRefreshPillar(ctx context.Context, minionID string) (string, error)
+	RefreshPillar(ctx context.Context, minionID string) (string, bool, error)
+	DispatchHighstate(ctx context.Context, minionID, intentHash string) (string, error)
 	PollJID(ctx context.Context, minionID, jid string) (*JIDResult, bool, error)
 	MasterLastSeen(ctx context.Context) (string, error)
 	KeyStates(ctx context.Context, minionID string) ([]string, error)
-	GenAcceptKey(ctx context.Context, minionID string, force bool) (*KeyPair, error)
-	MasterPublicKey(ctx context.Context) (string, error)
+	MinionIPs(ctx context.Context, minionID string) ([]string, error)
+	PreacceptKey(ctx context.Context, minionID, pub string) (string, error)
+	DeleteKeyWithPub(ctx context.Context, minionID, pub string) (string, error)
+	DispatchSyncModules(ctx context.Context, minionID string) (string, error)
+	DispatchKeyProof(ctx context.Context, minionID, challenge string) (string, error)
 }
 
 type jobArg struct {
 	Arg   []any          `json:"arg"`
 	Kwarg map[string]any `json:"kwarg"`
+}
+
+var OperatorJobFuns = []string{"test.ping", "saltutil.refresh_pillar", "state.highstate", SyncModulesFun, KeyProofFun}
+
+var jobNameReplacer = strings.NewReplacer(".", "-", "_", "-")
+
+const OperatorJobPrefix = "vcf-salt-operator-"
+
+func OperatorJobName(fun string) string {
+	return OperatorJobPrefix + jobNameReplacer.Replace(fun)
+}
+
+type Schedule struct {
+	UUID    string `json:"uuid"`
+	Name    string `json:"name"`
+	JobName string `json:"job_name"`
+}
+
+const scheduleLimit = 1000
+
+func (c *RaaSClient) Schedules(ctx context.Context) ([]Schedule, error) {
+	var ret struct {
+		Count   int        `json:"count"`
+		Results []Schedule `json:"results"`
+	}
+	if err := c.callRet(ctx, "schedule", "get", map[string]any{rpcLimit: scheduleLimit}, &ret); err != nil {
+		return nil, err
+	}
+	if ret.Count > len(ret.Results) {
+		return nil, fmt.Errorf("schedule.get: got %d of %d schedules", len(ret.Results), ret.Count)
+	}
+	return ret.Results, nil
+}
+
+const OperatorJobDesc = "Run by vcf-salt-operator for each VM. Do not delete: raas-setup recreates it."
+
+type Job struct {
+	UUID     string   `json:"uuid"`
+	Name     string   `json:"name"`
+	Desc     string   `json:"desc"`
+	Cmd      string   `json:"cmd"`
+	Fun      string   `json:"fun"`
+	TgtUUID  *string  `json:"tgt_uuid"`
+	Masters  []string `json:"masters"`
+	Arg      jobArg   `json:"arg"`
+	Metadata struct {
+		Auth struct {
+			Access map[string]map[string]bool `json:"access"`
+		} `json:"auth"`
+	} `json:"metadata"`
+}
+
+func hiddenInput(name string, value any) map[string]any {
+	return map[string]any{
+		"display_name": name,
+		"input_type":   "bool",
+		"required":     false,
+		"hidden":       true,
+		"default":      value,
+		"help":         nil,
+	}
+}
+
+func OperatorJobArgs(fun string) []any {
+	switch fun {
+	case "state.highstate":
+		return []any{hiddenInput("test", nil)}
+	case "saltutil.refresh_pillar":
+		return []any{hiddenInput("wait", false)}
+	}
+	return []any{}
+}
+
+func sameHiddenInputs(got, want []any) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range want {
+		g, ok := got[i].(map[string]any)
+		if !ok || g["hidden"] != true || g["default"] != want[i].(map[string]any)["default"] {
+			return false
+		}
+	}
+	return true
+}
+
+func (j *Job) Mismatch(fun string) string {
+	want := OperatorJobArgs(fun)
+	switch {
+	case j.Cmd != "local":
+		return fmt.Sprintf("runs cmd %q, not local", j.Cmd)
+	case j.Fun != fun:
+		return fmt.Sprintf("runs %q, not %q", j.Fun, fun)
+	case fun != KeyProofFun && fun != highstateFun && len(j.Arg.Kwarg) > 0:
+		return "has arguments"
+	case len(j.Arg.Arg) == 0 && len(want) > 0:
+		return "passes a caller's arguments through"
+	case !sameHiddenInputs(j.Arg.Arg, want):
+		return "has arguments"
+	case j.TgtUUID != nil:
+		return "has a fixed target"
+	}
+	switch fun {
+	case KeyProofFun:
+		return inputsMismatch(j.Arg.Kwarg, []string{inputChallenge})
+	case highstateFun:
+		return intentHashInputMismatch(j.Arg.Kwarg)
+	}
+	return ""
+}
+
+func intentHashInputMismatch(kwarg map[string]any) string {
+	exactly := "does not take exactly the pillar input " + IntentHashPillarKey
+	pillar, ok := kwarg[kwargPillar].(map[string]any)
+	if len(kwarg) != 1 || !ok || len(pillar) != 1 {
+		return exactly
+	}
+	def, ok := pillar[IntentHashPillarKey].(map[string]any)
+	if !ok {
+		if _, literal := pillar[IntentHashPillarKey]; literal {
+			return "has no pillar input " + IntentHashPillarKey
+		}
+		return exactly
+	}
+	if def["input_type"] != inputTypeString || def["required"] != false || def["hidden"] != false {
+		return fmt.Sprintf("pillar input %s is not an optional string", IntentHashPillarKey)
+	}
+	if d, set := def["default"]; set && d != nil && d != "" {
+		return fmt.Sprintf("pillar input %s has a default value", IntentHashPillarKey)
+	}
+	return ""
+}
+
+func OperatorJobKwarg(fun string) map[string]any {
+	switch fun {
+	case KeyProofFun:
+		return map[string]any{inputChallenge: stringInput(inputChallenge)}
+	case highstateFun:
+		input := stringInput(IntentHashPillarKey)
+		input["required"] = false
+		return map[string]any{kwargPillar: map[string]any{IntentHashPillarKey: input}}
+	}
+	return map[string]any{}
+}
+
+const (
+	KeyRunnerPreaccept = "vcf_keys.preaccept"
+	KeyRunnerDelete    = "vcf_keys.delete"
+)
+
+const (
+	cmdRunner           = "runner"
+	inputMinionID       = "id_"
+	inputPub            = "pub"
+	inputChallenge      = "challenge"
+	IntentHashPillarKey = "operator_intent_hash"
+	kwargPillar         = "pillar"
+	inputTypeString     = "string"
+	highstateFun        = "state.highstate"
+	rpcName             = "name"
+	rpcLimit            = "limit"
+	rpcCmd              = "cmd"
+	rpcFun              = "fun"
+	rpcMasters          = "masters"
+	rpcArg              = "arg"
+	rpcJobUUID          = "job_uuid"
+)
+
+var KeyRunnerFuns = []string{KeyRunnerPreaccept, KeyRunnerDelete}
+
+var keyRunnerInputs = []string{inputMinionID, inputPub}
+
+func KeyRunnerInputs() map[string]any {
+	inputs := map[string]any{}
+	for _, name := range keyRunnerInputs {
+		inputs[name] = stringInput(name)
+	}
+	return inputs
+}
+
+func stringInput(name string) map[string]any {
+	return map[string]any{
+		"display_name": name,
+		"input_type":   inputTypeString,
+		"required":     true,
+		"hidden":       false,
+		"default":      nil,
+		"help":         nil,
+	}
+}
+
+func inputsMismatch(kwarg map[string]any, names []string) string {
+	if len(kwarg) != len(names) {
+		if len(names) == 1 {
+			return "does not take exactly the input " + names[0]
+		}
+		return "does not take exactly the inputs " + strings.Join(names, " and ")
+	}
+	for _, name := range names {
+		def, ok := kwarg[name].(map[string]any)
+		if !ok {
+			return fmt.Sprintf("has no input %s", name)
+		}
+		if def["input_type"] != inputTypeString || def["required"] != true {
+			return fmt.Sprintf("input %s is not a required string", name)
+		}
+		if d, set := def["default"]; set && d != nil && d != "" {
+			return fmt.Sprintf("input %s has a default value", name)
+		}
+	}
+	return ""
+}
+
+func KeyRunnerJobName(fun, cluster string) string {
+	return OperatorJobName(fun) + "-" + jobNameReplacer.Replace(cluster)
+}
+
+func (j *Job) RunnerMismatch(fun, cluster string) string {
+	switch {
+	case len(j.Masters) != 1 || j.Masters[0] != cluster:
+		return fmt.Sprintf("runs on masters %v, not [%s]", j.Masters, cluster)
+	case j.Cmd != cmdRunner:
+		return fmt.Sprintf("runs cmd %q, not runner", j.Cmd)
+	case j.Fun != fun:
+		return fmt.Sprintf("runs %q, not %q", j.Fun, fun)
+	case len(j.Arg.Arg) > 0:
+		return "has positional arguments"
+	case j.TgtUUID != nil:
+		return "has a fixed target"
+	}
+	return inputsMismatch(j.Arg.Kwarg, keyRunnerInputs)
 }
 
 type KeyPair struct {
@@ -92,12 +338,18 @@ type RaaSClient struct {
 	mu         sync.RWMutex
 	jwt        string
 	masterPub  string
+	clusterID  string
 }
 
-func NewRaaSClient(baseURL, username, password, masterID string, skipTLSVerify bool, log logr.Logger) *RaaSClient {
-	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: skipTLSVerify}, //nolint:gosec
+func NewRaaSClient(
+	baseURL, username, password, masterID string, skipTLSVerify bool, caBundle string, log logr.Logger,
+) *RaaSClient {
+	tlsConfig := &tls.Config{InsecureSkipVerify: skipTLSVerify} //nolint:gosec
+	if caBundle != "" {
+		tlsConfig.RootCAs = x509.NewCertPool()
+		tlsConfig.RootCAs.AppendCertsFromPEM([]byte(caBundle))
 	}
+	transport := &http.Transport{TLSClientConfig: tlsConfig}
 	jar, _ := cookiejar.New(nil)
 	return &RaaSClient{
 		baseURL:  strings.TrimRight(baseURL, "/"),
@@ -149,7 +401,9 @@ func (c *RaaSClient) Login(ctx context.Context) error {
 
 	c.log.V(1).Info("POST /account/login", "username", c.username)
 
-	resp, err := c.httpClient.Do(req)
+	loginClient := *c.httpClient
+	loginClient.Timeout = loginTimeout
+	resp, err := loginClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("login: POST /account/login: %w", err)
 	}
@@ -160,8 +414,11 @@ func (c *RaaSClient) Login(ctx context.Context) error {
 		return fmt.Errorf("login: read response: %w", err)
 	}
 
+	if resp.StatusCode == http.StatusUnauthorized {
+		return fmt.Errorf("login failed: HTTP 401: %w", ErrLoginRejected)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("login failed: HTTP %d (check username/password): %s", resp.StatusCode, string(respBody))
+		return fmt.Errorf("login failed: HTTP %d: %s", resp.StatusCode, string(respBody))
 	}
 
 	var loginResp map[string]any
@@ -181,7 +438,7 @@ func (c *RaaSClient) Login(ctx context.Context) error {
 
 func (c *RaaSClient) ListPendingKeys(ctx context.Context) ([]string, error) {
 	respBody, statusCode, err := c.rawPost(ctx, rpc("minions", "get_minion_key_state",
-		map[string]any{"limit": 0, "page": 0, "key_state": "pending"}))
+		map[string]any{rpcLimit: 0, "page": 0, "key_state": "pending"}))
 	if err != nil {
 		return nil, fmt.Errorf("list_pending: %w", err)
 	}
@@ -194,7 +451,7 @@ func (c *RaaSClient) ListPendingKeys(ctx context.Context) ([]string, error) {
 
 func (c *RaaSClient) ListAcceptedKeys(ctx context.Context) ([]string, error) {
 	respBody, statusCode, err := c.rawPost(ctx, rpc("minions", "get_minion_key_state",
-		map[string]any{"limit": 0, "page": 0, "key_state": "accepted"}))
+		map[string]any{rpcLimit: 0, "page": 0, "key_state": "accepted"}))
 	if err != nil {
 		return nil, fmt.Errorf("list_accepted: %w", err)
 	}
@@ -205,24 +462,13 @@ func (c *RaaSClient) ListAcceptedKeys(ctx context.Context) ([]string, error) {
 	return extractMinions(respBody)
 }
 
-func (c *RaaSClient) AcceptKey(ctx context.Context, minionID string) error {
-	respBody, statusCode, err := c.rawPost(ctx, rpc("minions", "set_minion_key_state", map[string]any{
-		"minions":          []any{[]any{c.masterID, minionID}},
-		"state":            "accept",
-		"include_rejected": true,
-		"include_denied":   true,
-	}))
+func (c *RaaSClient) AcceptKey(ctx context.Context, minionID string) (string, error) {
+	kwarg := map[string]any{"include_rejected": true, "include_denied": true}
+	_, jid, err := c.wheel(ctx, "key.accept", []any{minionID}, kwarg)
 	if err != nil {
-		return fmt.Errorf("accept key for %q: %w", minionID, err)
+		return jid, fmt.Errorf("accept key for %q: %w", minionID, err)
 	}
-	if statusCode < 200 || statusCode >= 300 {
-		return fmt.Errorf("accept key for %q: HTTP %d: %s", minionID, statusCode, string(respBody))
-	}
-	c.log.V(1).Info("accept response", "minionID", minionID, "body", string(respBody))
-	if err := checkBodyError(respBody); err != nil {
-		return fmt.Errorf("accept key for %q: %w", minionID, err)
-	}
-	return nil
+	return jid, nil
 }
 
 func rpc(resource, method string, kwarg map[string]any) map[string]any {
@@ -240,24 +486,46 @@ func (c *RaaSClient) Call(ctx context.Context, resource, method string, kwarg ma
 	return body, nil
 }
 
-func (c *RaaSClient) TestPing(ctx context.Context, minionID string) (bool, error) {
-	jid, err := c.dispatch(ctx, minionID, "test.ping", nil)
+func (c *RaaSClient) TestPing(ctx context.Context, minionID string) (string, bool, error) {
+	jid, err := c.dispatch(ctx, minionID, "test.ping")
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
-	return c.waitBoolResult(ctx, minionID, jid, "test.ping")
+	ok, err := c.waitBoolResult(ctx, minionID, jid, "test.ping")
+	return jid, ok, err
 }
 
-func (c *RaaSClient) RefreshPillar(ctx context.Context, minionID string) (bool, error) {
-	jid, err := c.dispatch(ctx, minionID, "saltutil.refresh_pillar", nil)
-	if err != nil {
-		return false, err
-	}
-	return c.waitBoolResult(ctx, minionID, jid, "saltutil.refresh_pillar")
+func (c *RaaSClient) DispatchPing(ctx context.Context, minionID string) (string, error) {
+	return c.dispatch(ctx, minionID, "test.ping")
 }
 
-func (c *RaaSClient) DispatchHighstate(ctx context.Context, minionID string) (string, error) {
-	return c.dispatch(ctx, minionID, "state.highstate", nil)
+func (c *RaaSClient) DispatchRefreshPillar(ctx context.Context, minionID string) (string, error) {
+	return c.dispatch(ctx, minionID, "saltutil.refresh_pillar")
+}
+
+func (c *RaaSClient) RefreshPillar(ctx context.Context, minionID string) (string, bool, error) {
+	jid, err := c.dispatch(ctx, minionID, "saltutil.refresh_pillar")
+	if err != nil {
+		return "", false, err
+	}
+	ok, err := c.waitBoolResult(ctx, minionID, jid, "saltutil.refresh_pillar")
+	return jid, ok, err
+}
+
+func (c *RaaSClient) DispatchHighstate(ctx context.Context, minionID, intentHash string) (string, error) {
+	if intentHash == "" {
+		return c.dispatch(ctx, minionID, highstateFun)
+	}
+	return c.dispatchWith(ctx, minionID, highstateFun,
+		map[string]any{kwargPillar: map[string]any{IntentHashPillarKey: intentHash}})
+}
+
+func (c *RaaSClient) DispatchSyncModules(ctx context.Context, minionID string) (string, error) {
+	return c.dispatch(ctx, minionID, SyncModulesFun)
+}
+
+func (c *RaaSClient) DispatchKeyProof(ctx context.Context, minionID, challenge string) (string, error) {
+	return c.dispatchWith(ctx, minionID, KeyProofFun, map[string]any{inputChallenge: challenge})
 }
 
 func (c *RaaSClient) PollJID(ctx context.Context, minionID, jid string) (*JIDResult, bool, error) {
@@ -312,31 +580,232 @@ func (c *RaaSClient) PollJID(ctx context.Context, minionID, jid string) (*JIDRes
 	}, true, nil
 }
 
-func (c *RaaSClient) dispatch(ctx context.Context, minionID, fun string, kwarg map[string]any) (string, error) {
-	if kwarg == nil {
-		kwarg = map[string]any{}
-	}
-	name := "op-" + strings.NewReplacer(".", "-", "_", "-").Replace(fun)
-	jobUUID, err := c.saveJob(ctx, name, fun, kwarg)
+func (c *RaaSClient) dispatch(ctx context.Context, minionID, fun string) (string, error) {
+	return c.dispatchWith(ctx, minionID, fun, nil)
+}
+
+func (c *RaaSClient) dispatchWith(ctx context.Context, minionID, fun string, input map[string]any) (string, error) {
+	name := OperatorJobName(fun)
+	job, err := c.FindJob(ctx, name)
 	if err != nil {
 		return "", err
 	}
-	c.log.V(1).Info("saved job", "fun", fun, "jobUUID", jobUUID)
-	jid, err := c.routeCmd(ctx, jobUUID, minionID)
+	var jobUUID string
+	if job != nil {
+		if m := job.Mismatch(fun); m != "" {
+			return "", fmt.Errorf("RaaS job %q %s, repair it with raas-setup", name, m)
+		}
+		jobUUID = job.UUID
+	} else {
+		saved, err := c.saveJob(ctx, "op-"+jobNameReplacer.Replace(fun), fun, OperatorJobKwarg(fun))
+		if err != nil {
+			return "", fmt.Errorf(
+				"no RaaS job %q is readable by this account and saving one failed, create it with raas-setup: %w", name, err)
+		}
+		c.log.V(1).Info("saved job", "fun", fun, "jobUUID", saved)
+		jobUUID = saved
+	}
+	jid, err := c.routeCmd(ctx, jobUUID, minionID, input)
 	if err != nil {
+		if job != nil {
+			return "", fmt.Errorf("run RaaS job %q, raas-setup grants the operator's role run access: %w", name, err)
+		}
 		return "", err
 	}
 	c.log.V(1).Info("dispatched job", "fun", fun, "minionID", minionID, "jid", jid)
 	return jid, nil
 }
 
+func (c *RaaSClient) callRet(ctx context.Context, resource, method string, kwarg map[string]any, out any) error {
+	body, err := c.Call(ctx, resource, method, kwarg)
+	if err != nil {
+		return fmt.Errorf("%s.%s: %w", resource, method, err)
+	}
+	if err := checkBodyError(body); err != nil {
+		return fmt.Errorf("%s.%s: %w", resource, method, err)
+	}
+	var resp struct {
+		Ret json.RawMessage `json:"ret"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return fmt.Errorf("%s.%s: parse response: %w", resource, method, err)
+	}
+	if out == nil {
+		return nil
+	}
+	if err := json.Unmarshal(resp.Ret, out); err != nil {
+		return fmt.Errorf("%s.%s: parse result: %w", resource, method, err)
+	}
+	return nil
+}
+
+func (c *RaaSClient) FindJob(ctx context.Context, name string) (*Job, error) {
+	var ret struct {
+		Results []Job `json:"results"`
+	}
+	if err := c.callRet(ctx, "job", "get_jobs", map[string]any{rpcName: name}, &ret); err != nil {
+		return nil, err
+	}
+	var found []Job
+	for _, j := range ret.Results {
+		if j.Name == name {
+			found = append(found, j)
+		}
+	}
+	switch len(found) {
+	case 0:
+		return nil, nil
+	case 1:
+		return &found[0], nil
+	}
+	return nil, fmt.Errorf("%d RaaS jobs are named %q, keep one", len(found), name)
+}
+
+func (c *RaaSClient) SaveOperatorJob(ctx context.Context, jobUUID, fun string) (string, error) {
+	kwarg := jobFields(OperatorJobName(fun), fun, OperatorJobKwarg(fun))
+	kwarg["desc"] = OperatorJobDesc
+	if jobUUID != "" {
+		kwarg[rpcJobUUID] = jobUUID
+	}
+	var saved string
+	if err := c.callRet(ctx, "job", "save_job", kwarg, &saved); err != nil {
+		return "", err
+	}
+	return saved, nil
+}
+
+func (c *RaaSClient) SaveKeyRunnerJob(ctx context.Context, jobUUID, fun, cluster string) (string, error) {
+	kwarg := map[string]any{
+		rpcName:    KeyRunnerJobName(fun, cluster),
+		"desc":     OperatorJobDesc,
+		rpcCmd:     cmdRunner,
+		rpcFun:     fun,
+		rpcMasters: []string{cluster},
+		rpcArg:     jobArg{Arg: []any{}, Kwarg: KeyRunnerInputs()},
+	}
+	if jobUUID != "" {
+		kwarg[rpcJobUUID] = jobUUID
+	}
+	var saved string
+	if err := c.callRet(ctx, "job", "save_job", kwarg, &saved); err != nil {
+		return "", err
+	}
+	return saved, nil
+}
+
+func (c *RaaSClient) Cluster(ctx context.Context) (string, error) {
+	return c.cluster(ctx)
+}
+
+var KeyRunnerProbeTimeout = time.Minute
+
+func (c *RaaSClient) ProbeKeyRunner(ctx context.Context, fun string) (string, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, KeyRunnerProbeTimeout)
+	defer cancel()
+	ret, _, _, err := c.masterCmd(probeCtx, cmdRunner, fun, []any{}, map[string]any{inputMinionID: "*", inputPub: "probe"})
+	if err != nil && ctx.Err() == nil && errors.Is(probeCtx.Err(), context.DeadlineExceeded) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var text string
+	if json.Unmarshal(ret, &text) != nil {
+		text = string(ret)
+	}
+	return text, nil
+}
+
+func (c *RaaSClient) LoadedKeyRunnerDigest(ctx context.Context) (string, error) {
+	runCtx, cancel := context.WithTimeout(ctx, 2*KeyRunnerProbeTimeout)
+	defer cancel()
+	ext, err := c.masterString(runCtx, "config.get", "extension_modules")
+	if err != nil {
+		return "", err
+	}
+	if ext == "" {
+		return "", errors.New("config.get: the master reports no extension_modules")
+	}
+	path := strings.TrimRight(ext, "/") + "/runners/vcf_keys.py"
+	digest, err := c.masterString(runCtx, "salt.cmd", "file.get_hash", path, "sha256")
+	if err != nil {
+		return "", err
+	}
+	if len(digest) != 64 {
+		return "", fmt.Errorf("salt.cmd file.get_hash %s: %q", path, digest)
+	}
+	return digest, nil
+}
+
+func (c *RaaSClient) masterString(ctx context.Context, fun string, args ...any) (string, error) {
+	ret, ok, jid, err := c.masterCmd(ctx, cmdRunner, fun, args, map[string]any{})
+	if err != nil {
+		return "", err
+	}
+	var text string
+	if !ok || json.Unmarshal(ret, &text) != nil {
+		return "", fmt.Errorf("%s (jid=%s): %s", fun, jid, ret)
+	}
+	return text, nil
+}
+
+func (c *RaaSClient) FileContents(ctx context.Context, saltenv, path string) (string, bool, error) {
+	body, err := c.Call(ctx, "fs", "get_file", map[string]any{"saltenv": saltenv, "path": path})
+	if err != nil {
+		return "", false, fmt.Errorf("fs.get_file(%s:%s): %w", saltenv, path, err)
+	}
+	var resp struct {
+		Ret *struct {
+			Contents string `json:"contents"`
+		} `json:"ret"`
+		Error map[string]any `json:"error"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return "", false, fmt.Errorf("fs.get_file(%s:%s): parse response: %w", saltenv, path, err)
+	}
+	if resp.Error != nil || resp.Ret == nil {
+		return "", false, nil
+	}
+	return resp.Ret.Contents, true, nil
+}
+
+func (c *RaaSClient) SaveFile(ctx context.Context, saltenv, path, contents string, exists bool) error {
+	method := "save_file"
+	if exists {
+		method = "update_file"
+	}
+	return c.callRet(ctx, "fs", method, map[string]any{
+		"saltenv": saltenv, "path": path, "contents": contents, "content_type": "text/x-python",
+	}, nil)
+}
+
+func (c *RaaSClient) RolePerms(ctx context.Context, role string) ([]string, error) {
+	var ret map[string]struct {
+		Perms []string `json:"perms"`
+	}
+	if err := c.callRet(ctx, "auth", "get_role", map[string]any{"role_name": role}, &ret); err != nil {
+		return nil, err
+	}
+	r, ok := ret[role]
+	if !ok {
+		return nil, fmt.Errorf("auth.get_role: role %q not in the response", role)
+	}
+	return r.Perms, nil
+}
+
+func (c *RaaSClient) SaveJobAccess(ctx context.Context, jobUUID string, access map[string]map[string]bool) error {
+	return c.callRet(ctx, "job", "save_job_access", map[string]any{rpcJobUUID: jobUUID, "access_payload": access}, nil)
+}
+
+func jobFields(name, fun string, kwarg map[string]any) map[string]any {
+	return map[string]any{
+		rpcName: name, rpcCmd: "local", rpcFun: fun,
+		rpcArg: jobArg{Arg: OperatorJobArgs(fun), Kwarg: kwarg},
+	}
+}
+
 func (c *RaaSClient) saveJob(ctx context.Context, name, fun string, kwarg map[string]any) (string, error) {
-	body, status, err := c.rawPost(ctx, rpc("job", "save_job", map[string]any{
-		"name": name,
-		"cmd":  "local",
-		"fun":  fun,
-		"arg":  jobArg{Arg: []any{}, Kwarg: kwarg},
-	}))
+	body, status, err := c.rawPost(ctx, rpc("job", "save_job", jobFields(name, fun, kwarg)))
 	if err != nil {
 		return "", fmt.Errorf("save_job(%s): %w", fun, err)
 	}
@@ -362,16 +831,24 @@ func (c *RaaSClient) saveJob(ctx context.Context, name, fun string, kwarg map[st
 	return resp.Ret, nil
 }
 
-func (c *RaaSClient) routeCmd(ctx context.Context, jobUUID, minionID string) (string, error) {
-	body, status, err := c.rawPost(ctx, rpc("cmd", "route_cmd", map[string]any{
-		"job_uuid": jobUUID,
+func (c *RaaSClient) routeCmd(ctx context.Context, jobUUID, minionID string, input map[string]any) (string, error) {
+	cluster, err := c.cluster(ctx)
+	if err != nil {
+		return "", fmt.Errorf("route_cmd(%s): %w", minionID, err)
+	}
+	fields := map[string]any{
+		rpcJobUUID: jobUUID,
 		"tgt": map[string]any{
-			"salt": map[string]any{
+			cluster: map[string]any{
 				"tgt":      "L@" + minionID,
 				"tgt_type": "compound",
 			},
 		},
-	}))
+	}
+	if input != nil {
+		fields[rpcArg] = jobArg{Arg: []any{}, Kwarg: input}
+	}
+	body, status, err := c.rawPost(ctx, rpc("cmd", "route_cmd", fields))
 	if err != nil {
 		return "", fmt.Errorf("route_cmd(%s): %w", minionID, err)
 	}
@@ -418,52 +895,73 @@ func (c *RaaSClient) waitBoolResult(ctx context.Context, minionID, jid, fun stri
 	}
 }
 
-func (c *RaaSClient) MasterLastSeen(ctx context.Context) (string, error) {
+type masterPresence struct {
+	MasterID  string `json:"master_id"`
+	ClusterID string `json:"cluster_id"`
+	LastSeen  string `json:"last_seen"`
+}
+
+func (c *RaaSClient) presence(ctx context.Context) (*masterPresence, error) {
 	body, statusCode, err := c.rawPost(ctx, rpc("master", "get_master_presence", map[string]any{}))
 	if err != nil {
-		return "", fmt.Errorf("get_master_presence: %w", err)
+		return nil, fmt.Errorf("get_master_presence: %w", err)
 	}
 	if statusCode < 200 || statusCode >= 300 {
-		return "", fmt.Errorf("get_master_presence: HTTP %d: %s", statusCode, string(body))
+		return nil, fmt.Errorf("get_master_presence: HTTP %d: %s", statusCode, string(body))
 	}
 	if err := checkBodyError(body); err != nil {
-		return "", fmt.Errorf("get_master_presence: %w", err)
+		return nil, fmt.Errorf("get_master_presence: %w", err)
 	}
 	var resp struct {
 		Ret struct {
-			Results []struct {
-				MasterID string `json:"master_id"`
-				LastSeen string `json:"last_seen"`
-			} `json:"results"`
+			Results []masterPresence `json:"results"`
 		} `json:"ret"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
-		return "", fmt.Errorf("get_master_presence: %w", err)
+		return nil, fmt.Errorf("get_master_presence: %w", err)
 	}
 	for _, m := range resp.Ret.Results {
 		if m.MasterID == c.masterID {
-			return m.LastSeen, nil
+			return &m, nil
 		}
 	}
-	return "", nil
+	return nil, nil
 }
 
-func (c *RaaSClient) DeleteKey(ctx context.Context, minionID string) error {
-	respBody, statusCode, err := c.rawPost(ctx, rpc("minions", "set_minion_key_state", map[string]any{
-		"minions": []any{[]any{c.masterID, minionID}},
-		"state":   "delete",
-	}))
+func (c *RaaSClient) MasterLastSeen(ctx context.Context) (string, error) {
+	m, err := c.presence(ctx)
+	if err != nil || m == nil {
+		return "", err
+	}
+	return m.LastSeen, nil
+}
+
+func (c *RaaSClient) cluster(ctx context.Context) (string, error) {
+	c.mu.RLock()
+	cached := c.clusterID
+	c.mu.RUnlock()
+	if cached != "" {
+		return cached, nil
+	}
+	m, err := c.presence(ctx)
 	if err != nil {
-		return fmt.Errorf("delete key for %q: %w", minionID, err)
+		return "", err
 	}
-	if statusCode < 200 || statusCode >= 300 {
-		return fmt.Errorf("delete key for %q: HTTP %d: %s", minionID, statusCode, string(respBody))
+	if m == nil || m.ClusterID == "" {
+		return "", fmt.Errorf("master %q is not listed by RaaS with a cluster ID", c.masterID)
 	}
-	c.log.V(1).Info("delete response", "minionID", minionID, "body", string(respBody))
-	if err := checkBodyError(respBody); err != nil {
-		return fmt.Errorf("delete key for %q: %w", minionID, err)
+	c.mu.Lock()
+	c.clusterID = m.ClusterID
+	c.mu.Unlock()
+	return m.ClusterID, nil
+}
+
+func (c *RaaSClient) DeleteKey(ctx context.Context, minionID string) (string, error) {
+	_, jid, err := c.wheel(ctx, "key.delete", []any{minionID}, map[string]any{})
+	if err != nil {
+		return jid, fmt.Errorf("delete key for %q: %w", minionID, err)
 	}
-	return nil
+	return jid, nil
 }
 
 func (c *RaaSClient) KeyStates(ctx context.Context, minionID string) ([]string, error) {
@@ -498,22 +996,88 @@ func (c *RaaSClient) KeyStates(ctx context.Context, minionID string) ([]string, 
 	return states, nil
 }
 
-func (c *RaaSClient) GenAcceptKey(ctx context.Context, minionID string, force bool) (*KeyPair, error) {
-	ret, err := c.wheel(ctx, "key.gen_accept", []any{minionID}, map[string]any{"force": force})
+func (c *RaaSClient) MinionIPs(ctx context.Context, minionID string) ([]string, error) {
+	body, status, err := c.rawPost(ctx, rpc("minions", "get_minion_cache",
+		map[string]any{"minion_id": minionID}))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("minion_cache(%s): %w", minionID, err)
 	}
-	var pair KeyPair
-	if err := json.Unmarshal(ret, &pair); err != nil {
-		return nil, fmt.Errorf("key.gen_accept(%s): unexpected return shape", minionID)
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("minion_cache(%s): HTTP %d: %s", minionID, status, body)
 	}
-	if pair.Pub == "" && pair.Priv == "" {
-		return nil, nil
+	if err := checkBodyError(body); err != nil {
+		return nil, fmt.Errorf("minion_cache(%s): %w", minionID, err)
 	}
-	if pair.Pub == "" || pair.Priv == "" {
-		return nil, fmt.Errorf("key.gen_accept(%s): incomplete key pair returned", minionID)
+	var resp struct {
+		Ret struct {
+			Results []struct {
+				Minion string `json:"minion"`
+				Grains struct {
+					IPv4 []string `json:"ipv4"`
+				} `json:"grains"`
+			} `json:"results"`
+		} `json:"ret"`
 	}
-	return &pair, nil
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("minion_cache(%s): parse response: %w", minionID, err)
+	}
+	var ips []string
+	for _, r := range resp.Ret.Results {
+		if r.Minion == minionID {
+			ips = append(ips, r.Grains.IPv4...)
+		}
+	}
+	return ips, nil
+}
+
+func (c *RaaSClient) PreacceptKey(ctx context.Context, minionID, pub string) (string, error) {
+	return c.runKeyJob(ctx, KeyRunnerPreaccept, minionID, pub)
+}
+
+func (c *RaaSClient) DeleteKeyWithPub(ctx context.Context, minionID, pub string) (string, error) {
+	return c.runKeyJob(ctx, KeyRunnerDelete, minionID, pub)
+}
+
+func (c *RaaSClient) runKeyJob(ctx context.Context, fun, minionID, pub string) (string, error) {
+	cluster, err := c.cluster(ctx)
+	if err != nil {
+		return "", fmt.Errorf("%s(%s): %w", fun, minionID, err)
+	}
+	name := KeyRunnerJobName(fun, cluster)
+	job, err := c.FindJob(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	if job == nil {
+		return "", fmt.Errorf("no RaaS job %q is readable by this account, create it with raas-setup", name)
+	}
+	if m := job.RunnerMismatch(fun, cluster); m != "" {
+		return "", fmt.Errorf("RaaS job %q %s, repair it with raas-setup", name, m)
+	}
+	var routed struct {
+		Ret string `json:"ret"`
+	}
+	raw, err := c.Call(ctx, "cmd", "route_cmd", map[string]any{
+		rpcJobUUID: job.UUID,
+		rpcCmd:     cmdRunner,
+		rpcMasters: []any{cluster},
+		rpcArg:     jobArg{Arg: []any{}, Kwarg: map[string]any{inputMinionID: minionID, inputPub: pub}},
+	})
+	if err == nil {
+		err = checkBodyError(raw)
+	}
+	if err == nil {
+		err = json.Unmarshal(raw, &routed)
+	}
+	if err != nil {
+		return "", fmt.Errorf("run RaaS job %q for %s, raas-setup grants the operator's role run access: %w",
+			name, minionID, err)
+	}
+	if routed.Ret == "" {
+		return "", fmt.Errorf("run RaaS job %q for %s: empty JID in response: %s", name, minionID, raw)
+	}
+	c.log.V(1).Info("dispatched key runner job", "fun", fun, "minionID", minionID, "jid", routed.Ret)
+	return routed.Ret, nil
 }
 
 func (c *RaaSClient) MasterPublicKey(ctx context.Context) (string, error) {
@@ -523,7 +1087,7 @@ func (c *RaaSClient) MasterPublicKey(ctx context.Context) (string, error) {
 	if cached != "" {
 		return cached, nil
 	}
-	ret, err := c.wheel(ctx, "key.master_key_str", []any{}, map[string]any{})
+	ret, _, err := c.wheel(ctx, "key.master_key_str", []any{}, map[string]any{})
 	if err != nil {
 		return "", err
 	}
@@ -549,49 +1113,71 @@ func (c *RaaSClient) MasterPublicKey(ctx context.Context) (string, error) {
 	return pub, nil
 }
 
-func (c *RaaSClient) wheel(ctx context.Context, fun string, args []any, kwarg map[string]any) (json.RawMessage, error) {
+func (c *RaaSClient) wheel(
+	ctx context.Context, fun string, args []any, kwarg map[string]any,
+) (json.RawMessage, string, error) {
+	ret, success, jid, err := c.masterCmd(ctx, "wheel", fun, args, kwarg)
+	if err != nil {
+		return nil, jid, err
+	}
+	if !success {
+		return nil, jid, fmt.Errorf("%s: failed on master %s (jid %s)", fun, c.masterID, jid)
+	}
+	return ret, jid, nil
+}
+
+func (c *RaaSClient) masterCmd(
+	ctx context.Context, cmd, fun string, args []any, kwarg map[string]any,
+) (json.RawMessage, bool, string, error) {
+	cluster, err := c.cluster(ctx)
+	if err != nil {
+		return nil, false, "", fmt.Errorf("%s: %w", fun, err)
+	}
 	body, status, err := c.rawPost(ctx, rpc("cmd", "route_cmd", map[string]any{
-		"cmd":     "wheel",
-		"fun":     fun,
-		"masters": []any{c.masterID},
-		"arg":     jobArg{Arg: args, Kwarg: kwarg},
+		rpcCmd:     cmd,
+		rpcFun:     fun,
+		rpcMasters: []any{cluster},
+		rpcArg:     jobArg{Arg: args, Kwarg: kwarg},
 	}))
 	if err != nil {
-		return nil, fmt.Errorf("%s: route_cmd: %w", fun, err)
+		return nil, false, "", fmt.Errorf("%s: route_cmd: %w", fun, err)
 	}
 	if status < 200 || status >= 300 {
-		return nil, fmt.Errorf("%s: route_cmd: HTTP %d: %s", fun, status, body)
+		return nil, false, "", fmt.Errorf("%s: route_cmd: HTTP %d: %s", fun, status, body)
 	}
 	var routed struct {
 		Ret   string         `json:"ret"`
 		Error map[string]any `json:"error"`
 	}
 	if err := json.Unmarshal(body, &routed); err != nil {
-		return nil, fmt.Errorf("%s: route_cmd: parse response: %w", fun, err)
+		return nil, false, "", fmt.Errorf("%s: route_cmd: parse response: %w", fun, err)
+	}
+	if code, _ := routed.Error["code"].(float64); code == raasPermissionDeniedCode {
+		return nil, false, "", fmt.Errorf("%s: route_cmd: %w: %s", fun, ErrPermissionDenied, body)
 	}
 	if routed.Error != nil || routed.Ret == "" {
-		return nil, fmt.Errorf("%s: route_cmd: %s", fun, body)
+		return nil, false, "", fmt.Errorf("%s: route_cmd: %s", fun, body)
 	}
 	jid := routed.Ret
-	c.log.V(1).Info("dispatched wheel job", "fun", fun, "jid", jid)
+	c.log.V(1).Info("dispatched master job", "cmd", cmd, "fun", fun, "jid", jid)
 
 	for {
 		body, status, err := c.rawPost(ctx, rpc("ret", "get_jid", map[string]any{"jid": jid}))
 		if err != nil {
-			return nil, fmt.Errorf("%s: get_jid(%s): %w", fun, jid, err)
+			return nil, false, jid, fmt.Errorf("%s: get_jid(%s): %w", fun, jid, err)
 		}
 		if status < 200 || status >= 300 {
-			return nil, fmt.Errorf("%s: get_jid(%s): HTTP %d", fun, jid, status)
+			return nil, false, jid, fmt.Errorf("%s: get_jid(%s): HTTP %d", fun, jid, status)
 		}
 		var resp struct {
 			Ret   map[string]json.RawMessage `json:"ret"`
 			Error map[string]any             `json:"error"`
 		}
 		if err := json.Unmarshal(body, &resp); err != nil {
-			return nil, fmt.Errorf("%s: get_jid(%s): parse response: %w", fun, jid, err)
+			return nil, false, jid, fmt.Errorf("%s: get_jid(%s): parse response: %w", fun, jid, err)
 		}
 		if resp.Error != nil {
-			return nil, fmt.Errorf("%s: get_jid(%s): API error: %v", fun, jid, resp.Error["message"])
+			return nil, false, jid, fmt.Errorf("%s: get_jid(%s): API error: %v", fun, jid, resp.Error["message"])
 		}
 		if raw, ok := resp.Ret[c.masterID]; ok {
 			var result struct {
@@ -599,16 +1185,13 @@ func (c *RaaSClient) wheel(ctx context.Context, fun string, args []any, kwarg ma
 				Success bool            `json:"success"`
 			}
 			if err := json.Unmarshal(raw, &result); err != nil {
-				return nil, fmt.Errorf("%s: get_jid(%s): parse result: %w", fun, jid, err)
+				return nil, false, jid, fmt.Errorf("%s: get_jid(%s): parse result: %w", fun, jid, err)
 			}
-			if !result.Success {
-				return nil, fmt.Errorf("%s: failed on master %s (jid %s)", fun, c.masterID, jid)
-			}
-			return result.Return, nil
+			return result.Return, result.Success, jid, nil
 		}
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("%s: timed out waiting for result (jid=%s): %w", fun, jid, ctx.Err())
+			return nil, false, jid, fmt.Errorf("%s: timed out waiting for result (jid=%s): %w", fun, jid, ctx.Err())
 		case <-time.After(2 * time.Second):
 		}
 	}

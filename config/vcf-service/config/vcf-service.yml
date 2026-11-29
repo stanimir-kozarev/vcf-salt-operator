@@ -25,6 +25,15 @@
 #@   return getattr(c, key, default)
 #@ end
 
+#@ def provider_for(region):
+#@   for c in [form_configuration(region.name), getattr(region, "configuration", None)]:
+#@     if c != None and getattr(c, "credentialProvider", None) != None:
+#@       return c.credentialProvider
+#@     end
+#@   end
+#@   return None
+#@ end
+
 #@ def values_for(region):
 raas:
   connectionSecret: raas-connection
@@ -34,16 +43,26 @@ raas:
     username: #@ cfg(region, "raasUsername", "")
     password: #@ cfg(region, "raasPassword", "")
     insecureSkipVerify: #@ cfg(region, "raasInsecureSkipVerify", False)
+    caBundle: #@ cfg(region, "raasCABundle", "")
+    masterPublicKey: #@ cfg(region, "raasMasterPublicKey", "")
+    intentHash: #@ cfg(region, "raasIntentHash", "v2")
+    keyProof: #@ cfg(region, "raasKeyProof", "on")
+  tenantConnections: #@ list(cfg(region, "tenantConnections", []))
+  #@ if provider_for(region) != None:
+  credentialProvider: #@ provider_for(region)
+  #@ end
 enrolment:
   namespaces: #@ list(cfg(region, "enrolNamespaces", []))
   all: #@ cfg(region, "enrolAllNamespaces", False)
   namespaceSelector: #@ cfg(region, "enrolNamespaceSelector", "")
-  keyAcceptance: #@ cfg(region, "enrolKeyAcceptance", "discovery")
+  keyAcceptance: #@ cfg(region, "enrolKeyAcceptance", "preseed")
+minionKeyBits: #@ cfg(region, "minionKeyBits", 3072)
 scavenger:
   excludeMinions: #@ cfg(region, "scavengerExcludeMinions", "")
 rbac:
   tenantCredentialSecrets: false
   preseedKeys: #@ cfg(region, "preseedKeys", False)
+  restrictWrites: #@ cfg(region, "restrictWrites", True)
 #@ end
 
 #@ for region in data.values.regions:

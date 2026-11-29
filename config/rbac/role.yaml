@@ -54,6 +54,23 @@ rules:
   - patch
   - update
 - apiGroups:
+  - salt.vcf.io
+  resources:
+  - saltminions
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - watch
+- apiGroups:
+  - salt.vcf.io
+  resources:
+  - saltminions/status
+  verbs:
+  - get
+  - patch
+- apiGroups:
   - vmoperator.vmware.com
   resources:
   - virtualmachines
